@@ -172,7 +172,7 @@ def run():
         try:
 
             symbol = str(
-                item.get("lVal18AFC") or ""
+                item.get("lVa") or ""
             ).strip()
 
             if not symbol:
