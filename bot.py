@@ -20,8 +20,7 @@ def get_market_watch():
                 "insCode": it["insCode"],
                 "symbol":  it.get("lva"),
                 "close":   float(it.get("pDrCotVal") or 0),
-                "volume":  float(it.get("qtTotTran") or 0),
-                "value":   float(it.get("qTotTran5J") or 0),
+                ""value":   float(it.get("qTotTran5J") or 0),
             })
         except Exception:
             continue
