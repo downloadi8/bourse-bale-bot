@@ -1,2 +1,2 @@
 # bourse-bale-bot
-bourse scaner to bsle
+bourse scaner to bale
