@@ -20,7 +20,9 @@ def get_market_watch():
                 "insCode": it["insCode"],
                 "symbol":  it.get("lva"),
                 "close":   float(it.get("pDrCotVal") or 0),
-                ""value":   float(it.get("qTotTran5J") or 0),
+                "volume":  float(it.get("qtTotTran") or 0),
+                # اصلاح محاسبه ارزش در صورتی که سایت عدد صفر بدهد
+                "value":   float(it.get("qTotTran5J") or (float(it.get("qtTotTran") or 0) * float(it.get("pDrCotVal") or 0))),
             })
         except Exception:
             continue
@@ -154,19 +156,13 @@ def run():
     print(f"📨 {len(signals)} سیگنال ارسال شد")
 
 
+# ==========================================
+# این بخش تست است. به جای اسکن بازار، پیام تست می‌فرستد
+# ==========================================
 if __name__ == "__main__":
-    print("در حال اجرای تست اجباری...")
-    # دریافت داده‌های بازار
-    test_df = get_market_watch()
+    print("=== شروع تست نهایی ===")
+    print("در حال ارسال پیام تست به بله...")
     
-    # گرفتن ۳ نماد اول بازار بدون هیچ فیلتری
-    if not test_df.empty:
-        msg = "🧪 <b>تست موفقیت‌آمیز اتصال ربات</b>\n\n"
-        for _, row in test_df.head(3).iterrows():
-            msg += f"نماد: {row['symbol']} | قیمت: {row['close']}\n"
-        
-        # ارسال به بله
-        send_bale(msg)
-        print("پیام تست با موفقیت ارسال شد!")
-    else:
-        print("داده‌ای از بورس دریافت نشد.")
+    send_bale("🚀 <b>تست موفقیت‌آمیز!</b>\nاتصال ربات به بله کاملاً درست کار می‌کند.\nاگر این پیام را می‌بینید، یعنی توکن و چت آیدی شما صحیح است.")
+    
+    print("پیام ارسال شد.")
