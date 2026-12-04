@@ -1,63 +1,47 @@
+import os
 import requests
 from datetime import datetime
-import config
 
-# =====================================
-# تنظیمات اتصال
-# =====================================
+# ==========================================
+# تنظیمات ربات بله
+# ==========================================
 
-TSETMC = "https://cdn.tsetmc.com/api"
+BALE_TOKEN = os.getenv("BALE_TOKEN")
+BALE_CHAT_ID = os.getenv("BALE_CHAT_ID")
 
-BALE = f"https://tapi.bale.ai/bot{config.BALE_TOKEN}"
+BALE_URL = f"https://tapi.bale.ai/bot{BALE_TOKEN}/sendMessage"
 
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                  "AppleWebKit/537.36 (KHTML, like Gecko) "
-                  "Chrome/120.0.0.0 Safari/537.36",
-    "Accept": "application/json"
+# ==========================================
+# آدرس دریافت اطلاعات بازار از TSETMC
+# ==========================================
+
+TSETMC_URL = "https://cdn.tsetmc.com/api/ClosingPrice/GetMarketWatch"
+
+# ==========================================
+# نمادهای گروه فلزات اساسی
+# در صورت نیاز می‌توان نمادهای بیشتری اضافه کرد
+# ==========================================
+
+METALS_SYMBOLS = {
+    "فولاد", "فملی", "فخوز", "فاسمین", "فایرا",
+    "کاوه", "ارفع", "فخاس", "فروس", "فزرین",
+    "فسرب", "فمراد", "فنوال", "فولاژ", "فجر",
+    "هرمز", "ذوب", "کویر", "فسبزوار", "فسازان",
+    "فکمند", "فپنتا", "فنورد", "فروم", "فروی",
+    "زنگان", "کیمیا", "کاما", "کروی", "تاصیکو"
 }
 
 
-# =====================================
-# ارسال پیام به بله
-# =====================================
-
-def send_bale(text):
-
-    try:
-
-        res = requests.post(
-            f"{BALE}/sendMessage",
-            json={
-                "chat_id": config.BALE_CHAT_ID,
-                "text": text
-            },
-            timeout=20
-        )
-
-        print("پاسخ بله:", res.status_code)
-
-        res.raise_for_status()
-
-        result = res.json()
-
-        if not result.get("ok", False):
-            print("خطای بله:", result)
-
-        return result.get("ok", False)
-
-    except Exception as e:
-
-        print("خطای ارسال بله:", e)
-
-        return False
-
-
-# =====================================
-# دریافت اطلاعات بازار بورس
-# =====================================
+# ==========================================
+# دریافت اطلاعات بازار
+# ==========================================
 
 def get_market_data():
+
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Accept": "application/json"
+    }
 
     params = {
         "market": 0,
@@ -78,240 +62,208 @@ def get_market_data():
     }
 
     try:
-
         response = requests.get(
-            f"{TSETMC}/ClosingPrice/GetMarketWatch",
+            TSETMC_URL,
+            headers=headers,
             params=params,
-            headers=HEADERS,
             timeout=30
         )
 
         response.raise_for_status()
-
         data = response.json()
 
         market_data = data.get("marketwatch", [])
 
-        print("تعداد رکوردهای دریافتی:", len(market_data))
+        if not isinstance(market_data, list):
+            print("خطا: ساختار اطلاعات بازار معتبر نیست.")
+            return []
+
+        print(f"تعداد رکوردهای دریافتی: {len(market_data)}")
 
         if market_data:
-
             print("کلیدهای اطلاعات:")
             print(list(market_data[0].keys()))
 
-            print("نمونه نماد:")
-            print(market_data[0].get("lVal18AFC"))
-
         return market_data
 
-    except Exception as e:
+    except Exception as error:
+        print("خطا در دریافت اطلاعات TSETMC:")
+        print(error)
+        return []
 
-        print("خطا در دریافت اطلاعات بورس:", e)
 
-        return None
+# ==========================================
+# استخراج و بررسی نمادها
+# ==========================================
+
+def analyze_market(market_data):
+
+    results = []
+
+    print("\n========== بررسی نمونه اطلاعات ==========")
+
+    for item in market_data[:10]:
+        print(
+            "نماد:", item.get("lva"),
+            "| نام شرکت:", item.get("lvc"),
+            "| شناسه:", item.get("insCode")
+        )
+
+    print("=========================================\n")
+
+    for item in market_data:
+
+        # نماد معاملاتی
+        symbol = str(item.get("lva") or "").strip()
+
+        if not symbol:
+            continue
+
+        # فقط نمادهای گروه فلزات اساسی
+        if symbol not in METALS_SYMBOLS:
+            continue
+
+        try:
+            last_price = float(item.get("pDrCotVal") or 0)
+            closing_price = float(item.get("pClosing") or 0)
+            volume = int(item.get("qTotTran5J") or 0)
+            trade_count = int(item.get("zTotTran") or 0)
+            trade_value = int(item.get("qTotCap") or 0)
+
+            yesterday_price = float(item.get("py") or 0)
+
+            if yesterday_price > 0:
+                change_percent = (
+                    (last_price - yesterday_price)
+                    / yesterday_price
+                ) * 100
+            else:
+                change_percent = 0
+
+            results.append({
+                "symbol": symbol,
+                "name": item.get("lvc") or "",
+                "last_price": last_price,
+                "closing_price": closing_price,
+                "volume": volume,
+                "trade_count": trade_count,
+                "trade_value": trade_value,
+                "change_percent": change_percent
+            })
+
+        except (ValueError, TypeError) as error:
+            print(f"خطا در پردازش نماد {symbol}: {error}")
+
+    return results
 
 
-# =====================================
-# اسکن گروه فلزات اساسی
-# =====================================
+# ==========================================
+# ساخت پیام خروجی
+# ==========================================
 
-def run():
+def create_message(results):
 
-    print("=" * 40)
+    now = datetime.now().strftime("%Y/%m/%d - %H:%M")
 
-    print(
-        f"[{datetime.now():%Y-%m-%d %H:%M:%S}] "
-        "شروع اسکن گروه فلزات اساسی"
+    if not results:
+        return (
+            "⚠️ بورس‌یار\n\n"
+            "اطلاعات بازار دریافت شد، اما نمادی از فهرست "
+            "فلزات اساسی شناسایی نشد.\n\n"
+            "لطفاً گزارش GitHub Actions را بررسی کنید."
+        )
+
+    # مرتب‌سازی بر اساس ارزش معاملات
+    results.sort(
+        key=lambda x: x["trade_value"],
+        reverse=True
     )
 
+    message = (
+        "📊 بورس‌یار | دیده‌بان فلزات اساسی\n"
+        f"🕒 زمان بررسی: {now}\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+    )
+
+    for stock in results:
+
+        message += (
+            f"\n🔹 نماد: {stock['symbol']}\n"
+            f"💰 آخرین قیمت: {stock['last_price']:,.0f}\n"
+            f"📈 قیمت پایانی: {stock['closing_price']:,.0f}\n"
+            f"📊 درصد تغییر: {stock['change_percent']:.2f}%\n"
+            f"📦 حجم معاملات: {stock['volume']:,}\n"
+            f"🔄 تعداد معاملات: {stock['trade_count']:,}\n"
+            f"💵 ارزش معاملات: {stock['trade_value']:,}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+        )
+
+    message += f"\n✅ تعداد نمادهای شناسایی‌شده: {len(results)}"
+
+    return message
+
+
+# ==========================================
+# ارسال پیام به بله
+# ==========================================
+
+def send_to_bale(message):
+
+    if not BALE_TOKEN or not BALE_CHAT_ID:
+        print("خطا: تنظیمات BALE_TOKEN یا BALE_CHAT_ID موجود نیست.")
+        return False
+
+    try:
+        response = requests.post(
+            BALE_URL,
+            json={
+                "chat_id": BALE_CHAT_ID,
+                "text": message
+            },
+            timeout=30
+        )
+
+        print("پاسخ بله:", response.status_code)
+        print("متن پاسخ:", response.text)
+
+        response.raise_for_status()
+        return True
+
+    except Exception as error:
+        print("خطا در ارسال پیام به بله:")
+        print(error)
+        return False
+
+
+# ==========================================
+# اجرای اصلی ربات
+# ==========================================
+
+def main():
+
+    print("=" * 40)
+    print("شروع اسکن گروه فلزات اساسی")
     print("=" * 40)
 
     market_data = get_market_data()
 
-    if market_data is None:
-
-        send_bale(
-            "⚠️ خطا در دریافت اطلاعات بورس ایران از TSETMC"
-        )
-
-        return
-
     if not market_data:
-
-        print("داده‌ای از بازار دریافت نشد.")
-
-        send_bale(
-            "⚠️ اتصال به API برقرار شد اما اطلاعات بازار خالی است."
-        )
-
+        print("اطلاعاتی از بازار دریافت نشد.")
         return
 
-    # نمادهای مورد بررسی
+    results = analyze_market(market_data)
 
-    metals_keywords = [
-        "فولاد",
-        "فخوز",
-        "ذوب",
-        "فایرا",
-        "هرمز",
-        "کاوه",
-        "فسازان",
-        "فاسمین",
-        "فمراد",
-        "فنورد"
-    ]
+    print(f"تعداد نمادهای شناسایی‌شده: {len(results)}")
 
-    signals = []
+    message = create_message(results)
 
-    # =====================================
-    # بررسی نمادها
-    # =====================================
+    print("\nپیام آماده ارسال:")
+    print(message)
 
-    for item in market_data:
+    send_to_bale(message)
 
-        try:
+    print("\nپایان اجرای بورس‌یار")
 
-            symbol = str(
-                item.get("lVa") or ""
-            ).strip()
-
-            if not symbol:
-                continue
-
-            # بررسی گروه فلزات
-
-            is_metal = any(
-                keyword in symbol
-                for keyword in metals_keywords
-            )
-
-            if not is_metal:
-                continue
-
-            # قیمت آخرین معامله
-
-            price = float(
-                item.get("pDrCotVal") or 0
-            )
-
-            # حجم معاملات
-
-            volume = float(
-                item.get("qTotTran5J") or 0
-            )
-
-            # تعداد معاملات
-
-            trade_count = int(
-                item.get("zTotTran") or 0
-            )
-
-            # فقط نمادهای دارای معامله
-
-            if volume > 0 and trade_count > 0:
-
-                signals.append({
-
-                    "symbol": symbol,
-
-                    "price": price,
-
-                    "volume": volume,
-
-                    "trade_count": trade_count
-
-                })
-
-        except (ValueError, TypeError) as e:
-
-            print("خطا در پردازش نماد:", e)
-
-            continue
-
-    # =====================================
-    # بررسی نتیجه اسکن
-    # =====================================
-
-    print("تعداد نمادهای شناسایی‌شده:", len(signals))
-
-    if not signals:
-
-        print("هیچ نمادی شناسایی نشد.")
-
-        send_bale(
-            "🔍 اسکن بازار انجام شد.\n"
-            "هیچ نمادی از گروه فلزات اساسی "
-            "با حجم معاملات مثبت پیدا نشد."
-        )
-
-        return
-
-    # =====================================
-    # مرتب‌سازی بر اساس حجم
-    # =====================================
-
-    signals.sort(
-        key=lambda x: x["volume"],
-        reverse=True
-    )
-
-    # =====================================
-    # ساخت پیام
-    # =====================================
-
-    msg = (
-        "🚀 گزارش اسکن بورس‌یار\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "📊 گروه فلزات اساسی\n"
-        f"🔢 تعداد نمادها: {len(signals)}\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-    )
-
-    for item in signals:
-
-        msg += (
-
-            f"📈 نماد: {item['symbol']}\n"
-
-            f"💰 قیمت: {item['price']:,.0f}\n"
-
-            f"📊 حجم: {item['volume']:,.0f}\n"
-
-            f"🔄 تعداد معاملات: "
-            f"{item['trade_count']:,}\n"
-
-            "━━━━━━━━━━━━━━━━━━\n"
-
-        )
-
-    # =====================================
-    # ارسال گزارش به بله
-    # =====================================
-
-    # محدودیت طول پیام بله
-
-    max_length = 3500
-
-    messages = [
-        msg[i:i + max_length]
-        for i in range(0, len(msg), max_length)
-    ]
-
-    for message in messages:
-
-        send_bale(message)
-
-    print(
-        f"ارسال گزارش {len(signals)} نماد به بله انجام شد."
-    )
-
-    print("=" * 40)
-
-
-# =====================================
-# اجرای برنامه
-# =====================================
 
 if __name__ == "__main__":
-
-    run()
+    main()
