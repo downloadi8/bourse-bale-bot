@@ -17,7 +17,7 @@ def send_bale(text):
         print("bale error:", e)
 
 def run():
-    print(f"[{datetime.now():%H:%M}] شروع اسکن گروه فلزات اساسی (cs=27)...")
+    print(f"[{datetime.now():%H:%M}] شروع اسکن گروه فلزات اساسی...")
     
     try:
         r = requests.get(f"{TSETMC}/ClosingPrice/GetMarketWatch", headers=HEADERS, timeout=20)
@@ -27,44 +27,44 @@ def run():
         print("خطا در دریافت داده از بورس:", e)
         return
 
+    # لیست نام نمادهای معروف گروه فلزات اساسی
+    metals_keywords = ["فولاد", "فخوز", "ذوب", "شپنا", "فایرا", "هرمز", "کاوه", "فسازان", "فاسمین", "فمراد", "فنورد"]
+
     signals = []
-    debug_printed = 0
     
     for it in market_data:
         try:
-            symbol = it.get("lva", "ناشناس")
-            
-            # دریافت کد گروه صنعتی (cs)
-            # در API ممکن است عدد باشد یا رشته
-            cs = it.get("cs") 
-            
-            # چاپ ۵ نماد اول برای بررسی اینکه آیا فیلد cs وجود دارد یا نه
-            if debug_printed < 5:
-                print(f"دیباگ - نماد: {symbol} | کد گروه (cs): {cs}")
-                debug_printed += 1
+            symbol = str(it.get("lva", ""))
+            if not symbol:
+                continue
 
-            # شرط فیلتر: کد گروه باید 27 باشد (فلزات اساسی)
-            if cs == 27 or cs == "27":
+            # بررسی اینکه آیا نام نماد شامل کلمات کلیدی فلزات است یا نه
+            is_metal = any(keyword in symbol for keyword in metals_keywords)
+
+            if is_metal:
                 pl = float(it.get("pDrCotVal") or 0)
-                pc = float(it.get("pClosing") or 0)
                 tvol = float(it.get("qtTotTran") or 0)
                 
-                signals.append({
-                    "symbol": symbol,
-                    "pl": pl,
-                    "pc": pc,
-                    "tvol": tvol
-                })
+                # فقط نمادهایی که معامله شده‌اند (حجم بیشتر از صفر)
+                if tvol > 0:
+                    signals.append({
+                        "symbol": symbol,
+                        "pl": pl,
+                        "tvol": tvol
+                    })
                 
-        except Exception as e:
+        except Exception:
             continue
 
     if not signals:
         print("سیگنالی یافت نشد.")
-        send_bale("🔍 اسکن انجام شد. هیچ نمادی از گروه فلزات اساسی (cs=27) پیدا نشد.\nلطفاً لاگ‌های گیت‌هاب را بررسی کنید تا ببینیم فیلد cs چه مقداری برمی‌گرداند.")
+        send_bale("🔍 اسکن انجام شد. هیچ نمادی از گروه فلزات اساسی پیدا نشد.")
         return
 
-    msg = f"🚀 نمادهای گروه فلزات اساسی (cs=27)\nتعداد: {len(signals)} نماد\n\n"
+    msg = f"🚀 نمادهای گروه فلزات اساسی\nتعداد: {len(signals)} نماد\n\n"
+    # مرتب‌سازی بر اساس حجم معاملات (بزرگترین‌ها اول)
+    signals.sort(key=lambda x: x["tvol"], reverse=True)
+    
     for s in signals:
         msg += (
             f"📈 {s['symbol']}\n"
