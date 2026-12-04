@@ -3,9 +3,9 @@ import os
 BALE_TOKEN   = os.environ["BALE_TOKEN"]
 BALE_CHAT_ID = os.environ["BALE_CHAT_ID"]
 
-MIN_VALUE_RIAL    = 50_000_000_000
+MIN_VALUE_RIAL    = 1_000_000_000
 VOLUME_MULTIPLIER = 2
 MONEY_FLOW_MIN    = 0.10
 BUY_SELL_RATIO    = 1.2
 MA_PERIOD         = 20
-API_DELAY         = 0.3
+API_DELAY         = 0.1
