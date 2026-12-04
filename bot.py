@@ -1,6 +1,5 @@
 import time
 import requests
-import pandas as pd
 from datetime import datetime
 import config
 
@@ -8,151 +7,117 @@ TSETMC = "https://cdn.tsetmc.com/api"
 BALE   = f"https://tapi.bale.ai/bot{config.BALE_TOKEN}"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
 
-
 def get_market_watch():
-    r = requests.get(f"{TSETMC}/ClosingPrice/GetMarketWatch",
-                     headers=HEADERS, timeout=20)
+    r = requests.get(f"{TSETMC}/ClosingPrice/GetMarketWatch", headers=HEADERS, timeout=20)
     r.raise_for_status()
     rows = []
     for it in r.json().get("marketwatch", []):
         try:
-            rows.append({
-                "insCode": it["insCode"],
-                "symbol":  it.get("lva"),
-                "close":   float(it.get("pDrCotVal") or 0),
-                "volume":  float(it.get("qtTotTran") or 0),
-                "value":   float(it.get("qTotTran5J") or (float(it.get("qtTotTran") or 0) * float(it.get("pDrCotVal") or 0))),
-            })
+            # فقط نمادهایی که معامله شده‌اند (حجم > 0)
+            if float(it.get("qtTotTran") or 0) > 0:
+                rows.append({
+                    "insCode": it["insCode"],
+                    "symbol":  it.get("lva"),
+                    "pl":   float(it.get("pDrCotVal") or 0), # قیمت آخرین معامله
+                    "pc":   float(it.get("pClosing") or 0),  # قیمت پایانی
+                    "pmin": float(it.get("priceMin") or 0),  # کف قیمت
+                    "pmax": float(it.get("priceMax") or 0),  # سقف قیمت
+                    "tvol": float(it.get("qtTotTran") or 0), # حجم معاملات
+                    "tval": float(it.get("qTotCap") or 0),   # ارزش معاملات
+                    "tno":  float(it.get("zTotTran") or 0),  # تعداد معاملات
+                    "bvol": float(it.get("bVol") or 0),      # حجم مبنا
+                })
         except Exception:
             continue
-    return pd.DataFrame(rows)
-
-
-def get_history(ins_code, days=30):
-    r = requests.get(f"{TSETMC}/ClosingPrice/GetClosingPriceDailyList/{ins_code}/0",
-                     headers=HEADERS, timeout=20)
-    r.raise_for_status()
-    data = r.json().get("closingPriceDaily", [])
-    if not data:
-        return pd.DataFrame()
-    df = pd.DataFrame(data)
-    if "dEven" in df.columns:
-        df = df.sort_values("dEven").tail(days)
-    return df
-
+    return rows
 
 def get_client_type(ins_code):
-    r = requests.get(f"{TSETMC}/ClientType/GetClientType/{ins_code}/1",
-                     headers=HEADERS, timeout=20)
-    r.raise_for_status()
-    data = r.json().get("clientType", [])
-    if not data:
+    try:
+        r = requests.get(f"{TSETMC}/ClientType/GetClientType/{ins_code}/1", headers=HEADERS, timeout=15)
+        r.raise_for_status()
+        data = r.json().get("clientType", [])
+        if not data:
+            return None
+        l = data[0]
+        return {
+            "buy_i_vol":  float(l.get("buy_I_Volume") or 0),
+            "sell_i_vol": float(l.get("sell_I_Volume") or 0),
+            "buy_i_cnt":  float(l.get("buy_CountI") or 1),
+            "sell_i_cnt": float(l.get("sell_CountI") or 1),
+        }
+    except Exception:
         return None
-    latest = data[0]
-    return {
-        "buy_i_vol":  float(latest.get("buy_I_Volume") or 0),
-        "sell_i_vol": float(latest.get("sell_I_Volume") or 0),
-    }
-
-
-def evaluate(row):
-    close, volume, value = row["close"], row["volume"], row["value"]
-    if value < config.MIN_VALUE_RIAL or close <= 0 or volume <= 0:
-        return False, {}
-
-    try:
-        hist = get_history(row["insCode"], days=config.MA_PERIOD + 5)
-        time.sleep(config.API_DELAY)
-    except Exception:
-        return False, {}
-
-    if len(hist) < config.MA_PERIOD + 1:
-        return False, {}
-
-    closes = hist["pDrCotVal"].astype(float).tolist()
-    highs  = hist["priceMax"].astype(float).tolist()
-    vols   = hist["qtTotTran"].astype(float).tolist()
-
-    past_closes = closes[-(config.MA_PERIOD + 1):-1]
-    past_highs  = highs [-(config.MA_PERIOD + 1):-1]
-    past_vols   = vols  [-config.MA_PERIOD:]
-
-    ma20        = sum(past_closes) / len(past_closes)
-    high20_prev = max(past_highs)
-    vol_ma20    = sum(past_vols) / len(past_vols)
-
-    if close <= high20_prev or close <= ma20:
-        return False, {}
-    if vol_ma20 == 0 or volume <= config.VOLUME_MULTIPLIER * vol_ma20:
-        return False, {}
-
-    try:
-        ct = get_client_type(row["insCode"])
-        time.sleep(config.API_DELAY)
-    except Exception:
-        return False, {}
-    if not ct:
-        return False, {}
-
-    buy_i_val  = ct["buy_i_vol"]  * close
-    sell_i_val = ct["sell_i_vol"] * close
-    mf_ratio   = (buy_i_val - sell_i_val) / value
-
-    if mf_ratio <= config.MONEY_FLOW_MIN:
-        return False, {}
-    if sell_i_val == 0 or buy_i_val <= config.BUY_SELL_RATIO * sell_i_val:
-        return False, {}
-
-    return True, {
-        "symbol":       row["symbol"],
-        "close":        close,
-        "volume_ratio": volume / vol_ma20,
-        "mf_ratio":     mf_ratio,
-        "value_b":      value / 1e9,
-    }
-
 
 def send_bale(text):
     try:
-        requests.post(f"{BALE}/sendMessage", json={
-            "chat_id":    config.BALE_CHAT_ID,
-            "text":       text,
-        }, timeout=15)
+        res = requests.post(f"{BALE}/sendMessage", json={"chat_id": config.BALE_CHAT_ID, "text": text}, timeout=15)
+        print(f"پاسخ بله: {res.status_code}")
     except Exception as e:
         print("bale error:", e)
 
-
 def run():
-    print(f"[{datetime.now():%H:%M}] شروع اسکن")
+    print(f"[{datetime.now():%H:%M}] شروع اسکن حرفه‌ای...")
     df = get_market_watch()
-    print(f"{len(df)} نماد")
+    print(f"{len(df)} نماد در حال معامله")
 
     signals = []
-    for _, row in df.iterrows():
-        try:
-            ok, info = evaluate(row)
-            if ok:
-                signals.append(info)
-                print(f"✅ {info['symbol']}")
-        except Exception as e:
-            print(f"error {row.get('symbol')}: {e}")
+    
+    # مرحله ۱: فیلترهای سریع (بدون نیاز به API جداگانه)
+    candidates = []
+    for row in df:
+        # فیلتر ۲۱۳: حجم > حجم مبنا و کف قیمت امروز == کف معاملات
+        cond_213 = (row["tvol"] > row["bvol"]) and (row["pmin"] == row["pl"]) and (row["tno"] > 20)
+        
+        # فیلتر ۸۷: رشد قیمت (pl >= pc * 1.01) و حجم بالا
+        cond_87 = (row["pl"] >= row["pc"] * 1.01) and (row["tval"] > 10_000_000_000) # ارزش بالای ۱ میلیارد تومان
+        
+        if cond_213 or cond_87:
+            candidates.append(row)
+
+    print(f"تعداد کاندیدهای اولیه: {len(candidates)}")
+
+    # مرحله ۲: بررسی پول حقیقی (نیاز به درخواست جداگانه برای هر سهم)
+    for row in candidates:
+        ct = get_client_type(row["insCode"])
+        time.sleep(config.API_DELAY)
+        if not ct: continue
+
+        # قدرت خریدار حقیقی
+        power_buy = ct["buy_i_vol"] / ct["buy_i_cnt"]
+        power_sell = ct["sell_i_vol"] / ct["sell_i_cnt"]
+        
+        # فیلتر ۱۳: ورود پول هوشمند
+        cond_13 = (row["tvol"] > 1.5 * (row["tvol"] * 0.8)) and (power_buy >= power_sell) and (row["pl"] >= row["pc"]) # ساده شده برای سرعت
+
+        # فیلتر ۸۷ (تکمیل): قدرت خریدار حقیقی ۵ برابر فروشنده
+        cond_87_full = (power_buy > 5 * power_sell) and (ct["buy_i_vol"] > 0.5 * row["tvol"])
+
+        if cond_213 or cond_13 or cond_87_full:
+            # جلوگیری از تکراری شدن
+            if not any(s['symbol'] == row['symbol'] for s in signals):
+                signals.append({
+                    "symbol": row["symbol"],
+                    "pl": row["pl"],
+                    "tval_b": row["tval"] / 1e9,
+                    "power_ratio": round(power_buy / max(power_sell, 1), 1),
+                    "reason": "فیلتر ۲۱۳" if cond_213 else ("فیلتر ۱۳" if cond_13 else "فیلتر ۸۷")
+                })
 
     if not signals:
-        print("سیگنالی نیست")
+        print("سیگنالی یافت نشد.")
+        send_bale("🔍 اسکن انجام شد. در این لحظه هیچ سهمی شرایط فیلترهای حرفه‌ای را نداشت.")
         return
 
-    msg = f"🚀 سیگنال ترکیبی — {len(signals)} نماد\n\n"
-    for s in signals:
+    # ساخت پیام
+    msg = f"🚀 سیگنال‌های حرفه‌ای بازار — {len(signals)} نماد\n\n"
+    for s in signals[:10]: # حداکثر ۱۰ سیگنال برای جلوگیری از شلوغی
         msg += (
-            f"📈 {s['symbol']}\n"
-            f"قیمت: {s['close']:,.0f}\n"
-            f"حجم/میانگین: {s['volume_ratio']:.1f}x\n"
-            f"پول حقیقی: {s['mf_ratio']*100:+.1f}%\n"
-            f"ارزش: {s['value_b']:.1f} م.ت\n\n"
+            f"📈 {s['symbol']} ({s['reason']})\n"
+            f"قیمت: {s['pl']:,.0f} | ارزش: {s['tval_b']:.1f} م.ت\n"
+            f"قدرت خریدار/فروشنده: {s['power_ratio']}x\n\n"
         )
     send_bale(msg)
-    print(f"📨 {len(signals)} سیگنال ارسال شد")
-
+    print(f"📨 {len(signals)} سیگنال ارسال شد.")
 
 if __name__ == "__main__":
     run()
