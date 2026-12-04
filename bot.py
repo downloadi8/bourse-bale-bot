@@ -155,4 +155,18 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    print("در حال اجرای تست اجباری...")
+    # دریافت داده‌های بازار
+    test_df = get_market_watch()
+    
+    # گرفتن ۳ نماد اول بازار بدون هیچ فیلتری
+    if not test_df.empty:
+        msg = "🧪 <b>تست موفقیت‌آمیز اتصال ربات</b>\n\n"
+        for _, row in test_df.head(3).iterrows():
+            msg += f"نماد: {row['symbol']} | قیمت: {row['close']}\n"
+        
+        # ارسال به بله
+        send_bale(msg)
+        print("پیام تست با موفقیت ارسال شد!")
+    else:
+        print("داده‌ای از بورس دریافت نشد.")
