@@ -21,7 +21,6 @@ def get_market_watch():
                 "symbol":  it.get("lva"),
                 "close":   float(it.get("pDrCotVal") or 0),
                 "volume":  float(it.get("qtTotTran") or 0),
-                # اصلاح محاسبه ارزش در صورتی که سایت عدد صفر بدهد
                 "value":   float(it.get("qTotTran5J") or (float(it.get("qtTotTran") or 0) * float(it.get("pDrCotVal") or 0))),
             })
         except Exception:
@@ -118,7 +117,6 @@ def send_bale(text):
         requests.post(f"{BALE}/sendMessage", json={
             "chat_id":    config.BALE_CHAT_ID,
             "text":       text,
-            "parse_mode": "HTML",
         }, timeout=15)
     except Exception as e:
         print("bale error:", e)
@@ -143,10 +141,10 @@ def run():
         print("سیگنالی نیست")
         return
 
-    msg = f"🚀 <b>سیگنال ترکیبی</b> — {len(signals)} نماد\n\n"
+    msg = f"🚀 سیگنال ترکیبی — {len(signals)} نماد\n\n"
     for s in signals:
         msg += (
-            f"📈 <b>{s['symbol']}</b>\n"
+            f"📈 {s['symbol']}\n"
             f"قیمت: {s['close']:,.0f}\n"
             f"حجم/میانگین: {s['volume_ratio']:.1f}x\n"
             f"پول حقیقی: {s['mf_ratio']*100:+.1f}%\n"
@@ -156,13 +154,5 @@ def run():
     print(f"📨 {len(signals)} سیگنال ارسال شد")
 
 
-# ==========================================
-# این بخش تست است. به جای اسکن بازار، پیام تست می‌فرستد
-# ==========================================
 if __name__ == "__main__":
-    print("=== شروع تست نهایی ===")
-    print("در حال ارسال پیام تست به بله...")
-    
-    send_bale("🚀 <b>تست موفقیت‌آمیز!</b>\nاتصال ربات به بله کاملاً درست کار می‌کند.\nاگر این پیام را می‌بینید، یعنی توکن و چت آیدی شما صحیح است.")
-    
-    print("پیام ارسال شد.")
+    run()
