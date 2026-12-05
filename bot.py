@@ -15,7 +15,7 @@ from statistics import mean
 
 # =====================================================
 # BOURSEYAR SMART HUNTER
-# VERSION 5.3 - FULL FIXES (Volume, Sector, Targets)
+# VERSION 5.4 - FULL FIXES (Price Fallback + Volume + Targets)
 # =====================================================
 
 try:
@@ -42,11 +42,12 @@ MIN_HISTORY = 60
 MIN_SCORE = 55
 STRONG_SCORE = 80
 
-ALLOWED_FLOWS = {1, 2, 4}
+# 🛠️ اصلاح جریان بازار: 1 (بورس)، 2 (فرابورس)، 3 (بازار پایه)
+ALLOWED_FLOWS = {1, 2, 3}
 
 thread_local = local()
 
-# 🛠️ نقشه تبدیل کدهای صنعت به نام فارسی
+# نقشه تبدیل کدهای صنعت به نام فارسی
 SECTOR_MAP = {
     56: "رایانه", 43: "فرآورده‌های نفتی", 57: "دارو", 31: "املاک و مستغلات",
     60: "منابع طبیعی", 17: "کشاورزی", 23: "فرآورده‌های نفتی", 44: "تجهیزات و ماشین‌آلات",
@@ -121,6 +122,21 @@ def get_value(data, keys):
         if value is not None:
             try: return float(str(value).replace(",", "").strip())
             except Exception: continue
+    return 0.0
+
+# 🛠️ تابع جدید برای پیدا کردن اولین مقدار معتبر (بزرگتر از صفر)
+def get_positive_value(data, keys):
+    if not isinstance(data, dict):
+        return 0.0
+    for key in keys:
+        value = data.get(key)
+        if value is None: continue
+        try:
+            number = float(str(value).replace(",", "").strip())
+            if number > 0:
+                return number
+        except (ValueError, TypeError):
+            continue
     return 0.0
 
 def get_text(data, keys):
@@ -209,7 +225,7 @@ def fetch_market():
 
     if need_separate:
         logging.info("Fetching markets separately...")
-        for flow in [1, 2, 4]:
+        for flow in [1, 2, 3]:
             try:
                 data = get_json(MARKET_URL, params=market_params(flow), retries=2, timeout=40)
                 rows = extract_list(data, ["marketwatch", "marketWatch", "MarketWatch"])
@@ -238,7 +254,7 @@ def fetch_market():
 # =====================================================
 
 EXCLUDED_WORDS = [
-    "صندوق", "سرمایه گذاری", "سرمایه‌گذاری", "ETF", "اختیار", "اختیارخرید", "اختیارفروش",
+    "صندوق", "ETF", "اختیار", "اختیارخرید", "اختیارفروش",
     "اختیار خرید", "اختیار فروش", "اوراق", "مرابحه", "اجاره", "اسناد", "تسهیلات",
     "گواهی سپرده", "حق تقدم", "ح .", "ح-", "آتی", "کالا", "انرژی", "شاخص", "سپرده",
     "مشارکت", "صکوک", "خزانه", "سلف"
@@ -261,6 +277,7 @@ def filter_stocks(market):
     stocks = []
     counters = {"total": len(market), "missing_symbol": 0, "missing_code": 0, "invalid_flow": 0, "excluded_name": 0, "invalid_price": 0, "accepted": 0}
     observed_flows = {}
+    price_samples = []
 
     for item in market:
         if not isinstance(item, dict): continue
@@ -275,15 +292,36 @@ def filter_stocks(market):
         flow = get_flow(item)
         observed_flows[str(flow)] = (observed_flows.get(str(flow), 0) + 1)
 
-        if flow not in ALLOWED_FLOWS: counters["invalid_flow"] += 1; continue
-        if is_excluded_instrument(symbol, name): counters["excluded_name"] += 1; continue
+        if flow not in ALLOWED_FLOWS: 
+            counters["invalid_flow"] += 1
+            continue
 
-        price = get_value(item, ["pDrCotVal", "pl", "last", "pdv", "pClosing", "pc"])
-        if price <= 0: counters["invalid_price"] += 1; continue
+        if is_excluded_instrument(symbol, name): 
+            counters["excluded_name"] += 1
+            continue
+
+        # 🛠️ اصلاح قیمت: استفاده از تابع جدید برای خواندن قیمت‌های معتبر
+        price = get_positive_value(
+            item,
+            ["pDrCotVal", "pClosing", "iClose", "yClose", "pl", "pdv", "pc"]
+        )
+        
+        if len(price_samples) < 10:
+            price_samples.append({
+                "symbol": symbol,
+                "pDrCotVal": item.get("pDrCotVal"),
+                "pClosing": item.get("pClosing"),
+                "iClose": item.get("iClose"),
+                "yClose": item.get("yClose"),
+                "pdv": item.get("pdv")
+            })
+
+        if price <= 0: 
+            counters["invalid_price"] += 1
+            continue
 
         volume = get_value(item, ["qTotTran5J", "tvol", "volume"])
         
-        # 🛠 تبدیل کد صنعت به نام فارسی
         cs_code = get_value(item, ["cs", "csv", "cgrValCot"])
         industry_name = SECTOR_MAP.get(int(cs_code), "سایر گروه‌ها")
 
@@ -294,6 +332,7 @@ def filter_stocks(market):
         counters["accepted"] += 1
 
     logging.info("FILTER COUNTERS: %s", counters)
+    logging.info("PRICE DIAGNOSTIC: %s", price_samples)
     return stocks, counters
 
 # =====================================================
@@ -486,11 +525,9 @@ def calculate_targets(highs, lows, closes, supertrend_line):
     hp = find_pivots(recent_highs, 3, "high")
     lp = find_pivots(recent_lows, 3, "low")
 
-    # هدف اول
     resistances = [value for _, value in hp if value > current]
     target1 = min(resistances) if resistances else current * 1.05
 
-    # اهداف فیبوناچی
     impulse_low, impulse_high = 0, 0
     if hp:
         last_index, last_high = hp[-1]
@@ -507,11 +544,9 @@ def calculate_targets(highs, lows, closes, supertrend_line):
     target2 = impulse_low + wave * 1.272 if wave > 0 else target1 * 1.08
     target3 = impulse_low + wave * 1.618 if wave > 0 else target2 * 1.08
 
-    # تضمین صعودی بودن اهداف
     if target2 <= target1: target2 = target1 * 1.08
     if target3 <= target2: target3 = target2 * 1.08
 
-    # حد ضرر
     supports = [x for x in [supertrend_line, min(recent_lows[-20:])] if 0 < x < current]
     stop = max(supports) if supports else current * 0.95
 
@@ -559,7 +594,6 @@ def analyze_symbol(stock):
         closes.append(current_price)
         highs.append(current_price)
         lows.append(current_price)
-        # 🛠 اصلاح حجم
         v_to_add = stock["volume"] if stock["volume"] > 0 else (volumes[-1] if volumes else 0)
         volumes.append(v_to_add)
 
@@ -577,7 +611,6 @@ def analyze_symbol(stock):
     final = max(start, trend)
     opportunity = classify(start, trend, supertrend, structure)
     
-    # محاسبه تارگت‌ها با تابع اصلاح‌شده
     targets = calculate_targets(highs, lows, closes, st["line"])
     growth = (percent(targets["target3"], current_price) if targets["target3"] > 0 else 0)
 
