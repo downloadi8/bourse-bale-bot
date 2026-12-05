@@ -42,8 +42,8 @@ MIN_HISTORY = 60
 MIN_SCORE = 55
 STRONG_SCORE = 80
 
-# 🛠️ اصلاح جریان بازار: 1 (بورس)، 2 (فرابورس)، 3 (بازار پایه)
-ALLOWED_FLOWS = {1, 2, 3}
+# 🛠️ اصلاح جریان بازار: 1 (بورس)، 2 (فرابورس)، 4 (بازار پایه)
+ALLOWED_FLOWS = {1, 2, 4}
 
 thread_local = local()
 
