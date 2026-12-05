@@ -4,6 +4,7 @@ import time
 import requests
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from collections import defaultdict
 
 sys.stdout.reconfigure(encoding='utf-8')
 
@@ -18,6 +19,15 @@ CLIENT_URL = "https://cdn.tsetmc.com/api/ClientType/GetClientType/{}/1"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
+
+# 🛠️ دیکشنری گروه‌های صنعتی (بر اساس کد cs در بورس)
+SECTOR_MAP = {
+    27: "فلزات اساسی", 34: "خودرو و ساخت قطعات", 47: "بانک‌ها", 43: "فرآورده‌های نفتی",
+    57: "دارو", 39: "سیمان و آهک", 18: "محصولات شیمیایی", 21: "سرمایه‌گذاری‌ها",
+    32: "انبوه‌سازی و املاک", 35: "ماشین‌آلات", 42: "کاشی و سرامیک", 48: "بیمه",
+    56: "رایانه", 61: "قند و شکر", 67: "منابع طبیعی", 70: "حمل و نقل",
+    24: "کشاورزی", 15: "استخراج کانه‌های فلزی", 10: "انتشار و چاپ", 53: "پتروشیمی"
+}
 
 def to_number(value):
     try:
@@ -40,6 +50,14 @@ def calculate_rsi(prices, period=14):
         avg_loss = (avg_loss * (period - 1) + losses[i]) / period
     if avg_loss == 0: return 100.0
     return 100 - (100 / (1 + (avg_gain / avg_loss)))
+
+def is_allowed_instrument(symbol, name):
+    text = (symbol + " " + name).replace("ي", "ی").replace("ك", "ک")
+    # حذف حق تقدم، اوراق، آتی و اختیار
+    forbidden = ["حق تقدم", "اخزا", "اوراق", "آتی", "اختیار", "صکوک"]
+    for kw in forbidden:
+        if kw in text: return False
+    return True
 
 def get_market_watch():
     try:
@@ -79,7 +97,7 @@ def send_to_bale(text):
 
 def main():
     now = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%Y/%m/%d - %H:%M")
-    print(f"[{now}] شروع اسکن خودکار...")
+    print(f"[{now}] شروع اسکن با گروه‌بندی صنایع...")
     start_time = time.time()
     
     market = get_market_watch()
@@ -88,21 +106,37 @@ def main():
     candidates = []
     for item in market:
         symbol = str(item.get("lva") or "").strip()
+        name = str(item.get("lvc") or "").strip()
+        
+        if not is_allowed_instrument(symbol, name):
+            continue
+
         pdv = to_number(item.get("pdv") or item.get("pDrCotVal"))
         qtc = to_number(item.get("qtc") or item.get("qTotCap"))
         pe = to_number(item.get("pe"))
         
-        if not symbol or pdv <= 0 or qtc < 2_000_000_000 or pe > 25 or pe < 0:
+        if not symbol or pdv <= 0 or qtc < 2_000_000_000:
             continue
-        candidates.append({"symbol": symbol, "insCode": item.get("insCode"), "pdv": pdv, "pe": pe})
+        if pe > 0 and pe > 25: 
+            continue
+            
+        # دریافت کد صنعت و تبدیل به نام
+        cs_code = int(to_number(item.get("cs") or item.get("csv") or 0))
+        sector_name = SECTOR_MAP.get(cs_code, "سایر گروه‌ها")
+
+        candidates.append({
+            "symbol": symbol, "insCode": item.get("insCode"), "pdv": pdv, 
+            "pe": pe, "sector": sector_name
+        })
 
     candidates.sort(key=lambda x: x["pdv"], reverse=True)
     candidates = candidates[:150]
     print(f"کاندیدها: {len(candidates)}")
 
-    hot_money_list = []
-    breakout_list = []
-    rsi_list = []
+    # استفاده از دیکشنری برای دسته‌بندی بر اساس صنعت
+    grouped_hot = defaultdict(list)
+    grouped_breakout = defaultdict(list)
+    grouped_rsi = defaultdict(list)
 
     for cand in candidates:
         if time.time() - start_time > 240: break
@@ -118,52 +152,58 @@ def main():
         today_price = cand["pdv"]
         today_vol = vols[-1]
         ma20 = sum(closes[-20:]) / 20
-        
-        # 🛠 اصلاح خطای تقسیم بر صفر
         prev_vols_20 = vols[-21:-1]
         avg_vol20 = sum(prev_vols_20) / len(prev_vols_20) if len(prev_vols_20) > 0 else 0
         
         rsi = calculate_rsi(closes)
-        
         ct = get_client_type(cand["insCode"])
         time.sleep(0.05)
         
         buyer_power = 0
-        # 🛠 اصلاح خطای تقسیم بر صفر در قدرت خریدار
         if ct and ct["sell_i_cnt"] > 0 and ct["buy_i_cnt"] > 0:
             buyer_power = (ct["buy_i_vol"] / ct["buy_i_cnt"]) / (ct["sell_i_vol"] / ct["sell_i_cnt"])
 
-        # بررسی فیلتر ۱: پول داغ
+        # فیلتر ۱: پول داغ
         if avg_vol20 > 0 and (today_vol > 2.5 * avg_vol20) and (buyer_power > 1.5):
-            hot_money_list.append(cand["symbol"])
+            grouped_hot[cand["sector"]].append(cand["symbol"])
             
-        # بررسی فیلتر ۲: شکست مقاومت ۲۰ روزه
+        # فیلتر ۲: شکست مقاومت
         if (today_price > max(highs[-20:])) and (today_price > ma20):
-            breakout_list.append(cand["symbol"])
+            grouped_breakout[cand["sector"]].append(cand["symbol"])
             
-        # بررسی فیلتر ۳: RSI رو به بالا (بین ۴۰ تا ۶۵)
+        # فیلتر ۳: RSI
         rsi_prev = calculate_rsi(closes[:-1])
         if (40 <= rsi <= 65) and (rsi > rsi_prev):
-            rsi_list.append(cand["symbol"])
+            grouped_rsi[cand["sector"]].append(cand["symbol"])
 
-    # ساخت پیام تفکیک‌شده
-    msg = f"🤖 رادار خودکار بازار\n🕒 زمان: {now}\n"
-    msg += "━━━━━━━━━━━━━━━━━━\n\n"
+    # ==========================================
+    # ساخت پیام گروه‌بندی شده
+    # ==========================================
+    def format_grouped_message(title, grouped_data):
+        if not grouped_data:
+            return f"\n{title}\nموردی یافت نشد.\n"
+        
+        text = f"\n{title}\n"
+        for sector, symbols in grouped_data.items():
+            text += f"🔸 {sector}: {' - '.join(symbols)}\n"
+        return text
 
-    msg += "🔥 سهام با پول داغ:\n"
-    msg += " | ".join(hot_money_list) if hot_money_list else "موردی یافت نشد."
+    msg = f"🤖 رادار خودکار بازار (گروه‌بندی صنایع)\n🕒 زمان: {now}\n"
+    msg += "━━━━━━━━━━━━━━━━━━\n"
+
+    msg += format_grouped_message("🔥 سهام با پول داغ:", grouped_hot)
+    msg += "━━━━━━━━━━━━━━━━━━\n"
     
-    msg += "\n\n🚀 شکست مقاومت ۲۰ روزه:\n"
-    msg += " | ".join(breakout_list) if breakout_list else "موردی یافت نشد."
+    msg += format_grouped_message("🚀 شکست مقاومت ۲۰ روزه:", grouped_breakout)
+    msg += "━━━━━━━━━━━━━━━━━━\n"
     
-    msg += "\n\n📈 RSI رو به بالا (۴۰ تا ۶۵):\n"
-    msg += " | ".join(rsi_list) if rsi_list else "موردی یافت نشد."
+    msg += format_grouped_message("📈 RSI رو به بالا (۴۰ تا ۶۵):", grouped_rsi)
     
-    msg += "\n\n━━━━━━━━━━━━━━━━━━\n"
+    msg += "\n━━━━━━━━━━━━━━━━━━\n"
     msg += "⚠️ این گزارش تحلیلی است و توصیه قطعی خرید نیست."
     
     send_to_bale(msg)
-    print("گزارش خودکار ارسال شد.")
+    print("گزارش گروه‌بندی شده ارسال شد.")
 
 if __name__ == "__main__":
     main()
