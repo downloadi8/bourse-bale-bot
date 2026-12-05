@@ -11,9 +11,6 @@ BALE_TOKEN = os.getenv("BALE_TOKEN")
 BALE_CHAT_ID = os.getenv("BALE_CHAT_ID")
 BALE_URL = f"https://tapi.bale.ai/bot{BALE_TOKEN}/sendMessage"
 
-# دریافت نوع فیلتر از گیت‌هاب (پیش‌فرض: all)
-FILTER_TYPE = os.getenv("FILTER_TYPE", "all")
-
 TSETMC_URL = "https://cdn.tsetmc.com/api/ClosingPrice/GetMarketWatch"
 HISTORY_URL = "https://cdn.tsetmc.com/api/ClosingPrice/GetClosingPriceDailyList/{}/0"
 CLIENT_URL = "https://cdn.tsetmc.com/api/ClientType/GetClientType/{}/1"
@@ -82,7 +79,7 @@ def send_to_bale(text):
 
 def main():
     now = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%Y/%m/%d - %H:%M")
-    print(f"[{now}] شروع اسکن (نوع فیلتر: {FILTER_TYPE})...")
+    print(f"[{now}] شروع اسکن خودکار...")
     start_time = time.time()
     
     market = get_market_watch()
@@ -95,17 +92,17 @@ def main():
         qtc = to_number(item.get("qtc") or item.get("qTotCap"))
         pe = to_number(item.get("pe"))
         
-        # سخت‌گیری کمتر: ارزش معاملات بالای ۲۰۰ میلیون تومان و P/E زیر ۲۵
         if not symbol or pdv <= 0 or qtc < 2_000_000_000 or pe > 25 or pe < 0:
             continue
-            
         candidates.append({"symbol": symbol, "insCode": item.get("insCode"), "pdv": pdv, "pe": pe})
 
-    candidates.sort(key=lambda x: x["pdv"], reverse=True) # مرتب‌سازی ساده
+    candidates.sort(key=lambda x: x["pdv"], reverse=True)
     candidates = candidates[:150]
     print(f"کاندیدها: {len(candidates)}")
 
-    signals = []
+    hot_money_list = []
+    breakout_list = []
+    rsi_list = []
 
     for cand in candidates:
         if time.time() - start_time > 240: break
@@ -121,48 +118,52 @@ def main():
         today_price = cand["pdv"]
         today_vol = vols[-1]
         ma20 = sum(closes[-20:]) / 20
-        avg_vol20 = sum(vols[-21:-1]) / 20
+        
+        # 🛠 اصلاح خطای تقسیم بر صفر
+        prev_vols_20 = vols[-21:-1]
+        avg_vol20 = sum(prev_vols_20) / len(prev_vols_20) if len(prev_vols_20) > 0 else 0
+        
         rsi = calculate_rsi(closes)
         
         ct = get_client_type(cand["insCode"])
         time.sleep(0.05)
         
         buyer_power = 0
-        if ct and ct["sell_i_cnt"] > 0:
+        # 🛠 اصلاح خطای تقسیم بر صفر در قدرت خریدار
+        if ct and ct["sell_i_cnt"] > 0 and ct["buy_i_cnt"] > 0:
             buyer_power = (ct["buy_i_vol"] / ct["buy_i_cnt"]) / (ct["sell_i_vol"] / ct["sell_i_cnt"])
 
-        # --- فیلترهای جدید ---
-        is_hot_money = (today_vol > 2.5 * avg_vol20) and (buyer_power > 1.5)
-        is_breakout = (today_price > max(highs[-20:])) and (today_price > ma20)
-        is_rsi_good = (40 <= rsi <= 65) and (rsi > calculate_rsi(closes[:-1])) # رو به بالا
+        # بررسی فیلتر ۱: پول داغ
+        if avg_vol20 > 0 and (today_vol > 2.5 * avg_vol20) and (buyer_power > 1.5):
+            hot_money_list.append(cand["symbol"])
+            
+        # بررسی فیلتر ۲: شکست مقاومت ۲۰ روزه
+        if (today_price > max(highs[-20:])) and (today_price > ma20):
+            breakout_list.append(cand["symbol"])
+            
+        # بررسی فیلتر ۳: RSI رو به بالا (بین ۴۰ تا ۶۵)
+        rsi_prev = calculate_rsi(closes[:-1])
+        if (40 <= rsi <= 65) and (rsi > rsi_prev):
+            rsi_list.append(cand["symbol"])
 
-        tag = ""
-        if FILTER_TYPE == "hot_money" and is_hot_money: tag = "🔥 پول داغ"
-        elif FILTER_TYPE == "breakout" and is_breakout: tag = "🚀 شکست مقاومت"
-        elif FILTER_TYPE == "rsi" and is_rsi_good: tag = "📈 RSI رو به بالا"
-        elif FILTER_TYPE == "all":
-            tags = []
-            if is_hot_money: tags.append("🔥 پول داغ")
-            if is_breakout: tags.append("🚀 شکست مقاومت")
-            if is_rsi_good: tags.append("📈 RSI مناسب")
-            if tags: tag = " + ".join(tags)
+    # ساخت پیام تفکیک‌شده
+    msg = f"🤖 رادار خودکار بازار\n🕒 زمان: {now}\n"
+    msg += "━━━━━━━━━━━━━━━━━━\n\n"
 
-        if tag:
-            signals.append({
-                "symbol": cand["symbol"], "price": today_price, "tag": tag,
-                "vol_ratio": round(today_vol/avg_vol20, 1), "rsi": round(rsi, 1)
-            })
-
-    if not signals:
-        send_to_bale(f"🔍 اسکن ({FILTER_TYPE}) انجام شد.\nهیچ سهمی پیدا نشد.")
-        return
-
-    msg = f"🎯 گزارش اسکن ({FILTER_TYPE}) — {len(signals)} سهم\n🕒 {now}\n━━━━━━━━━━━━━━━━━━\n"
-    for s in signals:
-        msg += f"\n📈 {s['symbol']} | {s['tag']}\n💰 قیمت: {s['price']:,.0f} | حجم: {s['vol_ratio']}x | RSI: {s['rsi']}\n"
-        
+    msg += "🔥 سهام با پول داغ:\n"
+    msg += " | ".join(hot_money_list) if hot_money_list else "موردی یافت نشد."
+    
+    msg += "\n\n🚀 شکست مقاومت ۲۰ روزه:\n"
+    msg += " | ".join(breakout_list) if breakout_list else "موردی یافت نشد."
+    
+    msg += "\n\n📈 RSI رو به بالا (۴۰ تا ۶۵):\n"
+    msg += " | ".join(rsi_list) if rsi_list else "موردی یافت نشد."
+    
+    msg += "\n\n━━━━━━━━━━━━━━━━━━\n"
+    msg += "⚠️ این گزارش تحلیلی است و توصیه قطعی خرید نیست."
+    
     send_to_bale(msg)
-    print("گزارش ارسال شد.")
+    print("گزارش خودکار ارسال شد.")
 
 if __name__ == "__main__":
     main()
