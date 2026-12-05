@@ -1,8 +1,12 @@
 import os
+import sys
 import time
 import requests
 from datetime import datetime
 from zoneinfo import ZoneInfo
+
+# جلوگیری از خطای کدگذاری فارسی در گیت‌هاب
+sys.stdout.reconfigure(encoding='utf-8')
 
 # ==========================================
 # تنظیمات ربات بله
@@ -15,223 +19,220 @@ BALE_URL = f"https://tapi.bale.ai/bot{BALE_TOKEN}/sendMessage"
 # آدرس‌های TSETMC
 # ==========================================
 TSETMC_URL = "https://cdn.tsetmc.com/api/ClosingPrice/GetMarketWatch"
-DETAIL_URL = "https://cdn.tsetmc.com/api/ClosingPrice/GetClosingPriceInfo/{}"
+HISTORY_URL = "https://cdn.tsetmc.com/api/ClosingPrice/GetClosingPriceDailyList/{}/0"
+CLIENT_URL = "https://cdn.tsetmc.com/api/ClientType/GetClientType/{}/1"
 
-# ==========================================
-# تنظیمات ارتباط
-# ==========================================
 HEADERS = {
-    "User-Agent": "Mozilla/5.0",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     "Accept": "application/json, text/plain, */*",
-    "Referer": "https://www.tsetmc.com/",
-    "Origin": "https://www.tsetmc.com"
+    "Referer": "https://www.tsetmc.com/"
 }
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
 # ==========================================
-# نمادهای گروه فلزات اساسی
+# تنظیمات فیلترها (قابل تغییر)
 # ==========================================
-METALS_SYMBOLS = {
-    "فولاد", "فملی", "فخوز", "فاسمین", "فایرا", "کاوه", "ارفع", "فخاس",
-    "فروس", "فزرین", "فسرب", "فمراد", "فنوال", "فولاژ", "فجر", "هرمز",
-    "ذوب", "کویر", "فسبزوار", "فسازان", "فکمند", "فپنتا", "فنورد", "فروم",
-    "فروی", "زنگان", "کیمیا", "کاما", "کروی", "تاصیکو"
-}
+MIN_VALUE_TOMAN = 1_000_000_000  # حداقل ارزش معاملات (۱ میلیارد تومان)
+VOLUME_MULTIPLIER = 2.0          # حجم امروز حداقل ۲ برابر میانگین ۲۰ روزه
+MA_PERIOD = 20                   # دوره میانگین متحرک
 
-# ==========================================
-# تبدیل عدد
-# ==========================================
 def to_number(value):
     try:
         if value is None or value is False:
-            return 0
+            return 0.0
         return float(value)
     except (ValueError, TypeError):
-        return 0
+        return 0.0
 
 # ==========================================
-# دریافت فهرست نمادها از TSETMC
+# دریافت لیست لحظه‌ای بازار
 # ==========================================
-def get_market_data():
-    params = {
-        "market": 0,
-        "industrialGroup": "",
-        "paperTypes[0]": 1, "paperTypes[1]": 2, "paperTypes[2]": 3,
-        "paperTypes[3]": 4, "paperTypes[4]": 5, "paperTypes[5]": 6,
-        "paperTypes[6]": 7, "paperTypes[7]": 8, "paperTypes[8]": 9,
-        "showTraded": "false",
-        "withBestLimits": "false",
-        "hEven": 0,
-        "RefID": 0
-    }
+def get_market_watch():
     try:
-        response = SESSION.get(TSETMC_URL, params=params, timeout=30)
+        response = SESSION.get(TSETMC_URL, timeout=30)
         response.raise_for_status()
-        data = response.json()
-        market_data = data.get("marketwatch", [])
-        
-        if not isinstance(market_data, list):
-            print("ساختار اطلاعات بازار معتبر نیست.")
-            return []
-            
-        print(f"تعداد رکوردهای بازار: {len(market_data)}")
-        return market_data
-    except Exception as error:
-        print(f"خطا در دریافت فهرست بازار: {error}")
+        data = response.json().get("marketwatch", [])
+        print(f"تعداد کل نمادهای بازار: {len(data)}")
+        return data
+    except Exception as e:
+        print(f"خطا در دریافت لیست بازار: {e}")
         return []
 
 # ==========================================
-# دریافت اطلاعات واقعی هر نماد
+# دریافت تاریخچه ۲۰ روزه یک نماد
 # ==========================================
-def get_symbol_details(ins_code):
+def get_history(ins_code):
     try:
-        url = DETAIL_URL.format(ins_code)
+        url = HISTORY_URL.format(ins_code)
         response = SESSION.get(url, timeout=20)
         response.raise_for_status()
-        data = response.json()
-        details = data.get("closingPriceInfo")
+        data = response.json().get("closingPriceDaily", [])
         
-        if not isinstance(details, dict):
-            print(f"اطلاعات قیمت معتبر نیست: {ins_code}")
+        # مرتب‌سازی از قدیم به جدید
+        data = sorted(data, key=lambda x: x.get("dEven", 0))
+        return data
+    except Exception:
+        return []
+
+# ==========================================
+# دریافت اطلاعات حقیقی/حقوقی (پول هوشمند)
+# ==========================================
+def get_client_type(ins_code):
+    try:
+        url = CLIENT_URL.format(ins_code)
+        response = SESSION.get(url, timeout=20)
+        response.raise_for_status()
+        data = response.json().get("clientType", [])
+        if not data:
             return None
-            
-        return details
-    except Exception as error:
-        print(f"خطا در دریافت اطلاعات نماد {ins_code}: {error}")
+        latest = data[0]
+        return {
+            "buy_i_vol": to_number(latest.get("buy_I_Volume")),
+            "sell_i_vol": to_number(latest.get("sell_I_Volume"))
+        }
+    except Exception:
         return None
 
 # ==========================================
-# تحلیل اطلاعات بازار
+# ارسال به بله (با قابلیت تقسیم پیام طولانی)
 # ==========================================
-def analyze_market(market_data):
-    results = []
-    print("\nشروع دریافت اطلاعات اختصاصی نمادها...")
-    
-    for item in market_data:
-        symbol = str(item.get("lva") or "").strip()
-        if symbol not in METALS_SYMBOLS:
-            continue
-            
-        ins_code = item.get("insCode")
-        if not ins_code:
-            continue
-            
-        print(f"در حال بررسی: {symbol}")
-        details = get_symbol_details(ins_code)
-        
-        if not details:
-            continue
-
-        # 🔴 اصلاح کلیدی: استفاده از نام فیلدهای صحیح API
-        last_price = to_number(details.get("pdv") or details.get("pDrCotVal"))
-        closing_price = to_number(details.get("pcl") or details.get("pClosing"))
-        yesterday_price = to_number(details.get("py"))
-        
-        volume = int(to_number(details.get("qtj") or details.get("qTotTran5J")))
-        trade_count = int(to_number(details.get("ztt") or details.get("zTotTran")))
-        trade_value = int(to_number(details.get("qtc") or details.get("qTotCap")))
-
-        # اگر قیمت معتبر نبود، نماد را رد کن
-        if last_price <= 0 and closing_price <= 0:
-            print(f"قیمت معتبر نیست: {symbol}")
-            continue
-
-        if yesterday_price > 0:
-            change_percent = ((last_price - yesterday_price) / yesterday_price) * 100
-        else:
-            change_percent = 0
-
-        results.append({
-            "symbol": symbol,
-            "name": item.get("lvc") or "",
-            "last_price": last_price,
-            "closing_price": closing_price,
-            "yesterday_price": yesterday_price,
-            "volume": volume,
-            "trade_count": trade_count,
-            "trade_value": trade_value,
-            "change_percent": change_percent
-        })
-        
-        print(f"{symbol} | آخرین قیمت: {last_price} | پایانی: {closing_price} | حجم: {volume}")
-
-        # جلوگیری از ارسال درخواست‌های پشت سر هم
-        time.sleep(0.15)
-
-    return results
-
-# ==========================================
-# ساخت پیام خروجی
-# ==========================================
-def create_message(results):
-    now = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%Y/%m/%d - %H:%M")
-    
-    if not results:
-        return f"⚠️ بورس‌یار\n\nاطلاعات معتبر قیمتی برای نمادهای گروه فلزات دریافت نشد.\n🕒 زمان: {now}"
-        
-    results.sort(key=lambda x: x["trade_value"], reverse=True)
-    
-    message = (
-        "📊 بورس‌یار | دیده‌بان فلزات اساسی\n"
-        f"🕒 زمان بررسی: {now}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-    )
-    
-    for stock in results:
-        message += (
-            f"\n🔹 نماد: {stock['symbol']}\n"
-            f"💰 آخرین قیمت: {stock['last_price']:,.0f}\n"
-            f"📈 قیمت پایانی: {stock['closing_price']:,.0f}\n"
-            f"📊 درصد تغییر: {stock['change_percent']:.2f}%\n"
-            f"📦 حجم معاملات: {stock['volume']:,}\n"
-            f"🔄 تعداد معاملات: {stock['trade_count']:,}\n"
-            f"💵 ارزش معاملات: {stock['trade_value']:,}\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-        )
-        
-    message += f"\n✅ تعداد نمادهای معتبر: {len(results)}"
-    return message
-
-# ==========================================
-# ارسال پیام به بله
-# ==========================================
-def send_to_bale(message):
+def send_to_bale(text):
     if not BALE_TOKEN or not BALE_CHAT_ID:
-        print("تنظیمات ربات بله موجود نیست.")
-        return False
-    try:
-        response = requests.post(
-            BALE_URL,
-            json={"chat_id": BALE_CHAT_ID, "text": message},
-            timeout=30
-        )
-        print(f"پاسخ بله: {response.status_code}")
-        return True
-    except Exception as error:
-        print(f"خطا در ارسال پیام: {error}")
-        return False
+        print("توکن یا چت آیدی تنظیم نشده است.")
+        return
+        
+    # بله محدودیت 4000 کاراکتر دارد
+    chunks = [text[i:i+3900] for i in range(0, len(text), 3900)]
+    for chunk in chunks:
+        try:
+            response = requests.post(BALE_URL, json={
+                "chat_id": BALE_CHAT_ID,
+                "text": chunk
+            }, timeout=15)
+            print(f"پاسخ بله: {response.status_code}")
+        except Exception as e:
+            print(f"خطا در ارسال به بله: {e}")
 
 # ==========================================
 # اجرای اصلی
 # ==========================================
 def main():
-    print("=" * 45)
-    print("شروع اسکن بورس‌یار")
-    print("=" * 45)
+    now = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%Y/%m/%d - %H:%M")
+    print(f"[{now}] شروع اسکن هوشمند...")
     
-    market_data = get_market_data()
-    if not market_data:
-        print("اطلاعات بازار دریافت نشد.")
+    market = get_market_watch()
+    if not market:
         return
+
+    candidates = []
+    
+    # --------------------------------------
+    # مرحله ۱: فیلتر سریع (نقدشوندگی و قیمت)
+    # --------------------------------------
+    for item in market:
+        symbol = str(item.get("lva") or "").strip()
+        if not symbol: continue
         
-    results = analyze_market(market_data)
-    print(f"\nتعداد نمادهای معتبر پیدا شده: {len(results)}")
+        # استفاده از نام‌های متداول در GetMarketWatch
+        last_price = to_number(item.get("pDrCotVal") or item.get("pdv"))
+        trade_value = to_number(item.get("qTotCap") or item.get("qtc"))
+        volume = to_number(item.get("qTotTran5J") or item.get("qtj"))
+        
+        # اگر سهم امروز معامله نشده یا ارزشش کم است، رد شو
+        if last_price <= 0 or trade_value < (MIN_VALUE_TOMAN * 10): # API به ریال است
+            continue
+            
+        candidates.append({
+            "symbol": symbol,
+            "insCode": item.get("insCode"),
+            "last_price": last_price,
+            "trade_value": trade_value,
+            "volume": volume
+        })
+        
+    print(f"تعداد کاندیدهای نقدشونده (ارزش بالای {MIN_VALUE_TOMAN/1e9} میلیارد تومان): {len(candidates)}")
+
+    # --------------------------------------
+    # مرحله ۲: بررسی تاریخچه، شکست مقاومت و حجم
+    # --------------------------------------
+    signals = []
+    for cand in candidates:
+        hist = get_history(cand["insCode"])
+        time.sleep(0.15) # جلوگیری از بلاک شدن
+        
+        if len(hist) < MA_PERIOD + 1:
+            continue
+            
+        # محاسبه میانگین‌ها (فقط ۲۰ روز گذشته، نه امروز)
+        past_closes = [to_number(h.get("pDrCotVal") or h.get("pdv")) for h in hist[-MA_PERIOD:]]
+        past_highs = [to_number(h.get("priceMax") or h.get("pmx")) for h in hist[-MA_PERIOD:]]
+        past_vols = [to_number(h.get("qTotTran5J") or h.get("qtj")) for h in hist[-MA_PERIOD:]]
+        
+        ma20 = sum(past_closes) / len(past_closes)
+        high20 = max(past_highs)
+        avg_vol = sum(past_vols) / len(past_vols)
+        
+        # شرط ۱: شکست سقف ۲۰ روزه و بالای میانگین ۲۰ روزه
+        if cand["last_price"] <= high20 or cand["last_price"] <= ma20:
+            continue
+            
+        # شرط ۲: تایید حجم
+        if avg_vol == 0 or cand["volume"] <= (VOLUME_MULTIPLIER * avg_vol):
+            continue
+            
+        # --------------------------------------
+        # مرحله ۳: بررسی ورود پول هوشمند
+        # --------------------------------------
+        ct = get_client_type(cand["insCode"])
+        time.sleep(0.15)
+        
+        if not ct: continue
+        
+        # شرط ۳: قدرت خریدار حقیقی بیشتر از فروشنده
+        buy_val = ct["buy_i_vol"] * cand["last_price"]
+        sell_val = ct["sell_i_vol"] * cand["last_price"]
+        
+        if sell_val == 0: sell_val = 1 # جلوگیری از تقسیم بر صفر
+        if buy_val <= (1.2 * sell_val):
+            continue
+            
+        # ثبت سیگنال
+        signals.append({
+            "symbol": cand["symbol"],
+            "price": cand["last_price"],
+            "vol_ratio": round(cand["volume"] / avg_vol, 1),
+            "buy_power": round(buy_val / sell_val, 1),
+            "value_b": round(cand["trade_value"] / 1e10, 2) # تبدیل به میلیارد تومان
+        })
+        print(f"✅ سیگنال پیدا شد: {cand['symbol']}")
+
+    # --------------------------------------
+    # مرحله ۴: ارسال به بله
+    # --------------------------------------
+    if not signals:
+        print("سیگنالی یافت نشد.")
+        send_to_bale(f"🔍 اسکن هوشمند انجام شد.\n🕒 زمان: {now}\n\nهیچ سهمی شرایط «شکست مقاومت + حجم بالا + ورود پول هوشمند» را نداشت.")
+        return
+
+    # مرتب‌سازی بر اساس ارزش معاملات
+    signals.sort(key=lambda x: x["value_b"], reverse=True)
     
-    message = create_message(results)
-    send_to_bale(message)
+    msg = f"🚀 سیگنال‌های هوشمند بازار — {len(signals)} نماد\n🕒 زمان: {now}\n"
+    msg += "━━━━━━━━━━━━━━━━━━\n"
     
-    print("\nپایان اجرای موفقیت‌آمیز بورس‌یار")
+    for s in signals:
+        msg += (
+            f"\n📈 نماد: {s['symbol']}\n"
+            f"💰 قیمت: {s['price']:,.0f}\n"
+            f"📦 رشد حجم: {s['vol_ratio']}x\n"
+            f"🧠 قدرت خرید حقیقی: {s['buy_power']}x\n"
+            f"💵 ارزش معاملات: {s['value_b']} م.ت\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+        )
+        
+    send_to_bale(msg)
+    print("پایان اجرای موفق.")
 
 if __name__ == "__main__":
     main()
