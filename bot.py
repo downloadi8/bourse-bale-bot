@@ -36,7 +36,6 @@ def get_history(ins_code):
     try:
         res = SESSION.get(HISTORY_URL.format(ins_code), timeout=15)
         data = res.json().get("closingPriceDaily", [])
-        # مرتب‌سازی از قدیم به جدید
         return sorted(data, key=lambda x: x.get("dEven", 0))
     except:
         return []
@@ -50,16 +49,42 @@ def send_to_bale(text):
         except Exception as e:
             print("خطا بله:", e)
 
+def check_ichimoku_crossover(history):
+    valid_days = []
+    for h in history:
+        vol = to_number(h.get("qTotTran5J") or h.get("qtj"))
+        if vol > 0:
+            valid_days.append(h)
+            
+    if len(valid_days) < 27:
+        return False, 0, 0
+        
+    def calculate_lines(days_slice):
+        highs = [to_number(d.get("priceMax") or d.get("pmx")) for d in days_slice]
+        lows = [to_number(d.get("priceMin") or d.get("pmn")) for d in days_slice]
+        if not highs or not lows: return 0
+        return (max(highs) + min(lows)) / 2
+        
+    t_today = calculate_lines(valid_days[-9:])
+    k_today = calculate_lines(valid_days[-26:])
+    t_yesterday = calculate_lines(valid_days[-10:-1])
+    k_yesterday = calculate_lines(valid_days[-27:-1])
+    
+    # شرط کراس صعودی
+    if t_today >= k_today and t_yesterday < k_yesterday:
+        return True, t_today, k_today
+        
+    return False, 0, 0
+
 def main():
     now = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%Y/%m/%d - %H:%M")
-    print(f"[{now}] شروع اسکن ۴ فیلتر خانه سرمایه...")
+    print(f"[{now}] شروع اسکن ایچیموکو + مدیریت ریسک...")
     start_time = time.time()
     
     market = get_market_watch()
     if not market: return
 
     candidates = []
-    # فیلتر اولیه: فقط سهام با ارزش معاملات بالای ۵ میلیارد ریال (۵۰۰ میلیون تومان)
     for item in market:
         symbol = str(item.get("lva") or "").strip()
         pdv = to_number(item.get("pdv") or item.get("pDrCotVal"))
@@ -75,15 +100,11 @@ def main():
             "qtc": qtc
         })
     
-    # مرتب‌سازی و محدود کردن به ۲۰۰ سهم برتر برای جلوگیری از تایم‌اوت
     candidates.sort(key=lambda x: x["qtc"], reverse=True)
     candidates = candidates[:200]
-    print(f"در حال بررسی {len(candidates)} سهم...")
+    print(f"در حال بررسی {len(candidates)} سهم برتر...")
 
-    res_f5 = []
-    res_f12 = []
-    res_f16 = []
-    res_f20 = []
+    signals = []
 
     for cand in candidates:
         if time.time() - start_time > 240:
@@ -93,82 +114,58 @@ def main():
         hist = get_history(cand["insCode"])
         time.sleep(0.05)
         
-        if len(hist) < 30: continue
-
-        # استخراج داده‌های امروز
-        # در بعضی روزها که بازار بسته است، از داده‌های روز قبل استفاده می‌کنیم
-        pl = to_number(hist[-1].get("pDrCotVal") or hist[-1].get("pdv"))
-        pc = to_number(hist[-1].get("pClosing") or hist[-1].get("pcl"))
-        tno = to_number(hist[-1].get("zTotTran") or hist[-1].get("ztt"))
-        tvol = to_number(hist[-1].get("qTotTran5J") or hist[-1].get("qtj"))
-        bvol = to_number(hist[-1].get("bVol") or hist[-1].get("bv"))
-
-        closes = [to_number(h.get("pClosing") or h.get("pcl")) for h in hist[-30:]]
-        lows = [to_number(h.get("priceMin") or h.get("pmn")) for h in hist[-30:]]
-        highs = [to_number(h.get("priceMax") or h.get("pmx")) for h in hist[-30:]]
-        vols = [to_number(h.get("qTotTran5J") or h.get("qtj")) for h in hist[-30:]]
-
-        # ----------------------------------
-        # فیلتر ۵
-        # ----------------------------------
-        min_month = min(lows)
-        vol_3d = sum(vols[-3:]) / 3
-        vol_14d = sum(vols[-14:]) / 14
-        highest_14 = max(highs[-14:])
-        lowest_14 = min(lows[-14:])
-        stoch = 50 if highest_14 == lowest_14 else 100 * (pc - lowest_14) / (highest_14 - lowest_14)
+        is_cross, t, k = check_ichimoku_crossover(hist)
         
-        dist_min = ((pl - min_month) / min_month * 100) if min_month > 0 else 999
-        
-        if (dist_min < 4 and vol_3d >= vol_14d and stoch <= 20 and tno > 20 and bvol <= 100000):
-            res_f5.append(cand["symbol"])
+        if is_cross:
+            entry = cand["pdv"]
+            
+            # 🛑 محاسبه حد ضرر (Stop Loss)
+            # حد ضرر بر اساس خط کیجون‌سن است. اما برای اینکه ضرر بیشتر از ۴٪ نشود،
+            # بزرگترین عدد بین (کیجون منهای ۱ درصد) و (قیمت ورود منهای ۴ درصد) را انتخاب می‌کنیم.
+            sl_kijun = k * 0.99
+            sl_fixed = entry * 0.96
+            stop_loss = max(sl_kijun, sl_fixed) 
+            
+            # 🎯 محاسبه حد سود (Take Profit)
+            tp1 = entry * 1.08  # هدف اول: ۸ درصد سود
+            tp2 = entry * 1.15  # هدف دوم: ۱۵ درصد سود
+            
+            signals.append({
+                "symbol": cand["symbol"],
+                "entry": entry,
+                "sl": stop_loss,
+                "tp1": tp1,
+                "tp2": tp2,
+                "tenkan": round(t, 0),
+                "kijun": round(k, 0)
+            })
+            print(f"✅ سیگنال: {cand['symbol']} | ورود: {entry} | حد ضرر: {stop_loss}")
 
-        # ----------------------------------
-        # فیلتر ۱۲
-        # ----------------------------------
-        if 1.03 * pl <= pc:
-            res_f12.append(cand["symbol"])
+    if not signals:
+        send_to_bale(f"🔍 اسکن ایچیموکو انجام شد.\n🕒 زمان: {now}\n\nهیچ سهمی سیگنال کراس تنکان و کیجون نداشت.")
+        return
 
-        # ----------------------------------
-        # فیلتر ۱۶
-        # ----------------------------------
-        max_month = max(highs)
-        drop = ((max_month - pl) / max_month * 100) if max_month > 0 else 0
-        # محاسبه IncrementalVolume
-        v_3d_avg = 0
-        for v in vols[-4:-1]:
-            v_3d_avg = (v_3d_avg + v) / 2
-        inc_vol = (tvol >= 3 * v_3d_avg)
-        
-        if (inc_vol and tvol >= bvol and 6 <= drop <= 12):
-            res_f16.append(cand["symbol"])
-
-        # ----------------------------------
-        # فیلتر ۲۰ (۴ روز متوالی منفی)
-        # ----------------------------------
-        if len(closes) >= 5:
-            if closes[-5] > closes[-4] > closes[-3] > closes[-2] > closes[-1]:
-                res_f20.append(cand["symbol"])
-
-    # ساخت گزارش
-    msg = f"📊 اسکن ۴ فیلتر خانه سرمایه\n🕒 زمان: {now}\n"
+    msg = f"☁️ سیگنال‌های ایچیموکو (با نقطه ورود و مدیریت ریسک) — {len(signals)} نماد\n🕒 زمان: {now}\n"
     msg += "━━━━━━━━━━━━━━━━━━\n"
-
-    msg += f"\n🔹 فیلتر ۵ (کف ماهانه + استوکاستیک):\n"
-    msg += " | ".join(res_f5) if res_f5 else "موردی یافت نشد."
-
-    msg += f"\n\n🔹 فیلتر ۱۲ (اختلاف ۳٪ قیمت پایانی):\n"
-    msg += " | ".join(res_f12) if res_f12 else "موردی یافت نشد."
-
-    msg += f"\n\n🔹 فیلتر ۱۶ (اصلاح ۶-۱۲٪ + حجم):\n"
-    msg += " | ".join(res_f16) if res_f16 else "موردی یافت نشد."
-
-    msg += f"\n\n🔹 فیلتر ۲۰ (۴ روز منفی متوالی):\n"
-    msg += " | ".join(res_f20) if res_f20 else "موردی یافت نشد."
-
-    msg += "\n\n━━━━━━━━━━━━━━━━━━\n"
-    msg += "⚠️ این گزارش تحلیلی است و توصیه قطعی خرید نیست."
     
+    for s in signals:
+        # محاسبه درصدهای ریسک و پاداش برای نمایش
+        sl_pct = ((s['sl'] - s['entry']) / s['entry']) * 100
+        tp1_pct = ((s['tp1'] - s['entry']) / s['entry']) * 100
+        tp2_pct = ((s['tp2'] - s['entry']) / s['entry']) * 100
+
+        msg += (
+            f"\n📈 نماد: {s['symbol']}\n"
+            f"🎯 نقطه ورود: {s['entry']:,.0f}\n"
+            f"🛑 حد ضرر: {s['sl']:,.0f} ({sl_pct:.1f}%)\n"
+            f"🟢 هدف اول: {s['tp1']:,.0f} (+{tp1_pct:.1f}%)\n"
+            f"🚀 هدف دوم: {s['tp2']:,.0f} (+{tp2_pct:.1f}%)\n"
+            f"📊 تنکان: {s['tenkan']:,.0f} | کیجون: {s['kijun']:,.0f}\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+        )
+        
+    msg += "\n⚠️ توصیه: در هدف اول (۸٪) نیمی از سهام را بفروشید و حد ضرر باقی سهام را روی نقطه ورود (سر به سر) قرار دهید."
+        
     send_to_bale(msg)
     print("گزارش ارسال شد.")
 
