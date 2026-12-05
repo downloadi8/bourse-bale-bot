@@ -20,13 +20,12 @@ HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
-# 🛠️ دیکشنری گروه‌های صنعتی (بر اساس کد cs در بورس)
+# دیکشنری گروه‌های صنعتی
 SECTOR_MAP = {
-    27: "فلزات اساسی", 34: "خودرو و ساخت قطعات", 47: "بانک‌ها", 43: "فرآورده‌های نفتی",
-    57: "دارو", 39: "سیمان و آهک", 18: "محصولات شیمیایی", 21: "سرمایه‌گذاری‌ها",
-    32: "انبوه‌سازی و املاک", 35: "ماشین‌آلات", 42: "کاشی و سرامیک", 48: "بیمه",
-    56: "رایانه", 61: "قند و شکر", 67: "منابع طبیعی", 70: "حمل و نقل",
-    24: "کشاورزی", 15: "استخراج کانه‌های فلزی", 10: "انتشار و چاپ", 53: "پتروشیمی"
+    27: "فلزات اساسی", 34: "خودرو", 47: "بانک‌ها", 43: "فرآورده‌های نفتی",
+    57: "دارو", 39: "سیمان", 18: "شیمیایی", 21: "سرمایه‌گذاری", 32: "املاک",
+    35: "ماشین‌آلات", 42: "کاشی و سرامیک", 48: "بیمه", 56: "رایانه",
+    61: "قند و شکر", 67: "منابع طبیعی", 70: "حمل و نقل", 24: "کشاورزی"
 }
 
 def to_number(value):
@@ -36,28 +35,13 @@ def to_number(value):
     except (ValueError, TypeError):
         return 0.0
 
-def calculate_rsi(prices, period=14):
-    if len(prices) < period + 1: return 50.0
-    gains, losses = [], []
-    for i in range(1, len(prices)):
-        diff = prices[i] - prices[i-1]
-        if diff >= 0: gains.append(diff); losses.append(0)
-        else: gains.append(0); losses.append(abs(diff))
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
-    for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-    if avg_loss == 0: return 100.0
-    return 100 - (100 / (1 + (avg_gain / avg_loss)))
+def safe_div(a, b):
+    return a / b if b != 0 else 0
 
 def is_allowed_instrument(symbol, name):
     text = (symbol + " " + name).replace("ي", "ی").replace("ك", "ک")
-    # حذف حق تقدم، اوراق، آتی و اختیار
     forbidden = ["حق تقدم", "اخزا", "اوراق", "آتی", "اختیار", "صکوک"]
-    for kw in forbidden:
-        if kw in text: return False
-    return True
+    return not any(kw in text for kw in forbidden)
 
 def get_market_watch():
     try:
@@ -95,9 +79,33 @@ def send_to_bale(text):
         except Exception as e:
             print("خطا بله:", e)
 
+# ==========================================
+# محاسبات ایچیموکو
+# ==========================================
+def get_ichimoku(highs, lows):
+    if len(highs) < 52: return 0, 0, 0, 0
+    t = (max(highs[-9:]) + min(lows[-9:])) / 2
+    k = (max(highs[-26:]) + min(lows[-26:])) / 2
+    sa = (t + k) / 2
+    sb = (max(highs[-52:]) + min(lows[-52:])) / 2
+    return t, k, sa, sb
+
+# ==========================================
+# محاسبات فیبوناچی
+# ==========================================
+def get_fibonacci(high_60, low_60):
+    diff = high_60 - low_60
+    return {
+        "fib_50": high_60 - (diff * 0.500),
+        "fib_618": high_60 - (diff * 0.618),
+        "fib_786": high_60 - (diff * 0.786),
+        "ext_127": high_60 + (diff * 0.272),
+        "ext_161": high_60 + (diff * 0.618)
+    }
+
 def main():
     now = datetime.now(ZoneInfo("Asia/Tehran")).strftime("%Y/%m/%d - %H:%M")
-    print(f"[{now}] شروع اسکن با گروه‌بندی صنایع...")
+    print(f"[{now}] شروع اسکن ترکیبی (ایچیموکو + فیبوناچی + پول هوشمند)...")
     start_time = time.time()
     
     market = get_market_watch()
@@ -108,102 +116,112 @@ def main():
         symbol = str(item.get("lva") or "").strip()
         name = str(item.get("lvc") or "").strip()
         
-        if not is_allowed_instrument(symbol, name):
-            continue
+        if not is_allowed_instrument(symbol, name): continue
 
         pdv = to_number(item.get("pdv") or item.get("pDrCotVal"))
         qtc = to_number(item.get("qtc") or item.get("qTotCap"))
-        pe = to_number(item.get("pe"))
         
-        if not symbol or pdv <= 0 or qtc < 2_000_000_000:
-            continue
-        if pe > 0 and pe > 25: 
-            continue
+        if not symbol or pdv <= 0 or qtc < 2_000_000_000: continue
             
-        # دریافت کد صنعت و تبدیل به نام
         cs_code = int(to_number(item.get("cs") or item.get("csv") or 0))
         sector_name = SECTOR_MAP.get(cs_code, "سایر گروه‌ها")
 
-        candidates.append({
-            "symbol": symbol, "insCode": item.get("insCode"), "pdv": pdv, 
-            "pe": pe, "sector": sector_name
-        })
+        candidates.append({"symbol": symbol, "insCode": item.get("insCode"), "pdv": pdv, "sector": sector_name})
 
-    candidates.sort(key=lambda x: x["pdv"], reverse=True)
+    # بررسی ۱۵۰ سهم برتر برای جلوگیری از تایم‌اوت
     candidates = candidates[:150]
-    print(f"کاندیدها: {len(candidates)}")
-
-    # استفاده از دیکشنری برای دسته‌بندی بر اساس صنعت
-    grouped_hot = defaultdict(list)
-    grouped_breakout = defaultdict(list)
-    grouped_rsi = defaultdict(list)
+    
+    # دیکشنری برای گروه‌بندی سیگنال‌ها
+    grouped_signals = defaultdict(list)
 
     for cand in candidates:
         if time.time() - start_time > 240: break
 
         hist = get_history(cand["insCode"])
         time.sleep(0.05)
-        if len(hist) < 50: continue
+        if len(hist) < 60: continue
 
-        closes = [to_number(h.get("pDrCotVal") or h.get("pdv")) for h in hist[-50:]]
-        highs = [to_number(h.get("priceMax") or h.get("pmx")) for h in hist[-50:]]
-        vols = [to_number(h.get("qTotTran5J") or h.get("qtj")) for h in hist[-50:]]
+        highs = [to_number(h.get("priceMax") or h.get("pmx")) for h in hist[-60:]]
+        lows = [to_number(h.get("priceMin") or h.get("pmn")) for h in hist[-60:]]
         
         today_price = cand["pdv"]
-        today_vol = vols[-1]
-        ma20 = sum(closes[-20:]) / 20
-        prev_vols_20 = vols[-21:-1]
-        avg_vol20 = sum(prev_vols_20) / len(prev_vols_20) if len(prev_vols_20) > 0 else 0
         
-        rsi = calculate_rsi(closes)
+        # ۱. محاسبات ایچیموکو
+        t_today, k_today, sa, sb = get_ichimoku(highs, lows)
+        t_yest, k_yest, _, _ = get_ichimoku(highs[:-1], lows[:-1])
+        kumo_top = max(sa, sb)
+        
+        # شرط روند: قیمت بالای ابر کومو
+        is_above_cloud = today_price > kumo_top
+        
+        # شرط کراس: تنکان از پایین کیجون را قطع کند
+        is_tk_cross = (t_today > k_today) and (t_yest <= k_yest)
+
+        # ۲. محاسبات فیبوناچی (نقطه ورود در اصلاح)
+        high_60, low_60 = max(highs), min(lows)
+        fib = get_fibonacci(high_60, low_60)
+        
+        # شرط فیبوناچی: قیمت در ناحیه طلایی (بین ۵۰٪ و ۶۱.۸٪) باشد
+        in_golden_zone = (fib["fib_618"] <= today_price <= fib["fib_50"])
+
+        # ۳. بررسی پول هوشمند
         ct = get_client_type(cand["insCode"])
         time.sleep(0.05)
         
-        buyer_power = 0
+        is_smart_money = False
         if ct and ct["sell_i_cnt"] > 0 and ct["buy_i_cnt"] > 0:
-            buyer_power = (ct["buy_i_vol"] / ct["buy_i_cnt"]) / (ct["sell_i_vol"] / ct["sell_i_cnt"])
+            buyer_power = safe_div(ct["buy_i_vol"] / ct["buy_i_cnt"], ct["sell_i_vol"] / ct["sell_i_cnt"])
+            if buyer_power > 1.3: # قدرت خریدار حداقل ۱.۳ برابر
+                is_smart_money = True
 
-        # فیلتر ۱: پول داغ
-        if avg_vol20 > 0 and (today_vol > 2.5 * avg_vol20) and (buyer_power > 1.5):
-            grouped_hot[cand["sector"]].append(cand["symbol"])
-            
-        # فیلتر ۲: شکست مقاومت
-        if (today_price > max(highs[-20:])) and (today_price > ma20):
-            grouped_breakout[cand["sector"]].append(cand["symbol"])
-            
-        # فیلتر ۳: RSI
-        rsi_prev = calculate_rsi(closes[:-1])
-        if (40 <= rsi <= 65) and (rsi > rsi_prev):
-            grouped_rsi[cand["sector"]].append(cand["symbol"])
-
-    # ==========================================
-    # ساخت پیام گروه‌بندی شده
-    # ==========================================
-    def format_grouped_message(title, grouped_data):
-        if not grouped_data:
-            return f"\n{title}\nموردی یافت نشد.\n"
+        # ==========================================
+        # تصمیم‌گیری نهایی (ترکیب شرایط)
+        # ==========================================
+        signal_tag = ""
         
-        text = f"\n{title}\n"
-        for sector, symbols in grouped_data.items():
-            text += f"🔸 {sector}: {' - '.join(symbols)}\n"
-        return text
+        # سیگنال طلایی ۱: کراس ایچیموکو + بالای ابر + پول هوشمند
+        if is_tk_cross and is_above_cloud and is_smart_money:
+            signal_tag = "☁️ کراس ایچیموکو + پول هوشمند"
+            
+        # سیگنال طلایی ۲: ناحیه طلایی فیبوناچی + بالای ابر + پول هوشمند
+        elif in_golden_zone and is_above_cloud and is_smart_money:
+            signal_tag = "✨ فیبوناچی طلایی + پول هوشمند"
 
-    msg = f"🤖 رادار خودکار بازار (گروه‌بندی صنایع)\n🕒 زمان: {now}\n"
-    msg += "━━━━━━━━━━━━━━━━━━\n"
+        if signal_tag:
+            # محاسبه حد ضرر و سود
+            entry = today_price
+            # حد ضرر: پایین‌ترین مقدار بین فیبوناچی 78.6 و 5% زیر قیمت ورود
+            stop_loss = max(fib["fib_786"], entry * 0.95)
+            tp1 = fib["ext_127"]
+            tp2 = fib["ext_161"]
+            
+            grouped_signals[cand["sector"]].append(
+                f"🔹 {cand['symbol']} ({signal_tag})\n"
+                f"   💰 ورود: {entry:,.0f} | 🛑 ضرر: {stop_loss:,.0f}\n"
+                f"   🎯 هدف ۱: {tp1:,.0f} | 🚀 هدف ۲: {tp2:,.0f}"
+            )
 
-    msg += format_grouped_message("🔥 سهام با پول داغ:", grouped_hot)
+    # ==========================================
+    # ساخت و ارسال پیام
+    # ==========================================
+    if not grouped_signals:
+        send_to_bale(f"🔍 اسکن ترکیبی (ایچیموکو + فیبوناچی + پول هوشمند) انجام شد.\n🕒 زمان: {now}\n\nموردی منطبق با این استراتژی پیدا نشد.")
+        return
+
+    msg = f"👑 سیگنال‌های استراتژی ترکیبی (Ichimoku + Fibo + Smart Money)\n"
+    msg += f"🕒 زمان: {now}\n"
     msg += "━━━━━━━━━━━━━━━━━━\n"
     
-    msg += format_grouped_message("🚀 شکست مقاومت ۲۰ روزه:", grouped_breakout)
+    for sector, signals in grouped_signals.items():
+        msg += f"\n📌 گروه: {sector}\n"
+        for s in signals:
+            msg += f"{s}\n\n"
+            
     msg += "━━━━━━━━━━━━━━━━━━\n"
-    
-    msg += format_grouped_message("📈 RSI رو به بالا (۴۰ تا ۶۵):", grouped_rsi)
-    
-    msg += "\n━━━━━━━━━━━━━━━━━━\n"
-    msg += "⚠️ این گزارش تحلیلی است و توصیه قطعی خرید نیست."
-    
+    msg += "⚠️ حد ضرر و اهداف بر اساس سطوح فیبوناچی محاسبه شده است."
+
     send_to_bale(msg)
-    print("گزارش گروه‌بندی شده ارسال شد.")
+    print("گزارش ترکیبی ارسال شد.")
 
 if __name__ == "__main__":
     main()
