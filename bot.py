@@ -1,22 +1,50 @@
+# -*- coding: utf-8 -*-
+
+"""
+=========================================================
+ BOURSEYAR SMART HUNTER V5.0
+ شکارچی هوشمند سهام جامانده و سهام دارای روند صعودی
+=========================================================
+
+Features:
+- TSETMC Market Watch
+- Stocks only (no ETFs / funds)
+- Bottom Hunter
+- Trend Hunter
+- Real money flow
+- Buyer power
+- RSI / EMA / MACD
+- Supertrend
+- Volume ratio
+- Support / Resistance
+- Fibonacci extension targets
+- Risk management
+- Data quality control
+- Bale Bot reporting
+
+Environment variables:
+BALE_TOKEN
+BALE_CHAT_ID
+"""
+
 import os
-import sys
 import time
+import math
+import logging
 import requests
-import concurrent.futures
 
 from datetime import datetime
-from zoneinfo import ZoneInfo
-from threading import local
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-# =====================================================
-# BOURSEYAR SMART HUNTER
-# FINAL VERSION 4.0
-# =====================================================
 
-sys.stdout.reconfigure(encoding="utf-8")
+# =========================================================
+# تنظیمات اصلی
+# =========================================================
 
-BALE_TOKEN = os.getenv("BALE_TOKEN")
-BALE_CHAT_ID = os.getenv("BALE_CHAT_ID")
+VERSION = "5.0"
+
+BALE_TOKEN = os.getenv("BALE_TOKEN", "").strip()
+BALE_CHAT_ID = os.getenv("BALE_CHAT_ID", "").strip()
 
 BASE_URL = "https://cdn.tsetmc.com/api"
 
@@ -27,90 +55,1162 @@ HISTORY_URL = (
     "/ClosingPrice/GetClosingPriceDailyList/{}/0"
 )
 
-MONEY_URL = (
+CLIENT_URL = (
     BASE_URL +
     "/ClientType/GetClientType/{}/1/0"
 )
 
-HEADERS = {
+MAX_WORKERS = 8
+
+HISTORY_DAYS = 90
+
+MIN_HISTORY = 35
+
+TOP_COUNT = 15
+
+REQUEST_TIMEOUT = 20
+
+MIN_PRICE = 1
+
+# در صورت نیاز می‌توان این مقادیر را با ساختار واقعی
+# پاسخ API و فیلترهای بازار تنظیم کرد.
+ALLOWED_FLOWS = {1, 2, 4}
+
+# مقدار 300 در نسخه قبلی استفاده شده بود.
+# این مقدار به‌تنهایی معیار قطعی تشخیص سهام نیست؛
+# تشخیص اصلی با حذف ابزارهای غیرسهامی و اعتبارسنجی نماد انجام می‌شود.
+STOCK_TYPE = 300
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
+)
+
+SESSION = requests.Session()
+
+SESSION.headers.update({
     "User-Agent": "Mozilla/5.0",
     "Accept": "application/json",
     "Referer": "https://www.tsetmc.com/"
-}
-
-MAX_WORKERS = 8
-MIN_HISTORY = 60
-
-MIN_SCORE = 55
-STRONG_SCORE = 80
-
-# فقط بازارهای موردنظر
-ALLOWED_FLOWS = {1, 2, 4}
-
-# فقط سهام عادی
-STOCK_TYPE = 300
-
-thread_local = local()
+})
 
 
-# =====================================================
-# SESSION
-# =====================================================
+# =========================================================
+# ابزارهای عمومی
+# =========================================================
 
-def get_session():
-
-    if not hasattr(thread_local, "session"):
-
-        thread_local.session = requests.Session()
-
-        thread_local.session.headers.update(HEADERS)
-
-    return thread_local.session
-
-
-def get_json(url, timeout=25):
-
-    response = get_session().get(
-        url,
-        timeout=timeout
-    )
-
-    response.raise_for_status()
-
-    return response.json()
-
-
-# =====================================================
-# UTILITIES
-# =====================================================
-
-def num(value):
+def safe_float(value, default=None):
 
     try:
 
         if value is None:
-            return 0.0
+            return default
 
-        return float(value)
+        result = float(value)
 
-    except:
+        if not math.isfinite(result):
+            return default
 
-        return 0.0
+        return result
+
+    except Exception:
+
+        return default
 
 
-def get_value(data, keys):
+def safe_int(value, default=None):
+
+    try:
+
+        if value is None:
+            return default
+
+        return int(float(value))
+
+    except Exception:
+
+        return default
+
+
+def first_value(data, keys, default=None):
+
+    if not isinstance(data, dict):
+        return default
 
     for key in keys:
 
-        if key in data:
+        if key in data and data[key] is not None:
 
-            value = num(data[key])
+            return data[key]
 
-            if value != 0:
+    return default
+
+
+def recursive_find(data, keys):
+
+    """
+    جست‌وجوی مقاوم فیلد در ساختارهای تو در توی JSON.
+    """
+
+    if isinstance(data, dict):
+
+        for key in keys:
+
+            if key in data and data[key] is not None:
+
+                return data[key]
+
+        for value in data.values():
+
+            result = recursive_find(value, keys)
+
+            if result is not None:
+                return result
+
+    elif isinstance(data, list):
+
+        for item in data:
+
+            result = recursive_find(item, keys)
+
+            if result is not None:
+                return result
+
+    return None
+
+
+def get_json(url):
+
+    try:
+
+        response = SESSION.get(
+            url,
+            timeout=REQUEST_TIMEOUT
+        )
+
+        response.raise_for_status()
+
+        return response.json()
+
+    except Exception as exc:
+
+        logging.warning(
+            "API error: %s | %s",
+            url,
+            exc
+        )
+
+        return None
+
+
+def extract_list(data, possible_keys):
+
+    if isinstance(data, list):
+        return data
+
+    if not isinstance(data, dict):
+        return []
+
+    for key in possible_keys:
+
+        value = data.get(key)
+
+        if isinstance(value, list):
+            return value
+
+    for value in data.values():
+
+        if isinstance(value, list):
+
+            if value and isinstance(value[0], dict):
                 return value
 
-    return 0.0
+    return []
 
+
+def format_number(value):
+
+    if value is None:
+        return "نامشخص"
+
+    try:
+
+        return f"{float(value):,.0f}"
+
+    except Exception:
+
+        return "نامشخص"
+
+
+def format_percent(value):
+
+    if value is None:
+        return "نامشخص"
+
+    return f"{value:.2f}%"
+
+
+def format_money(value):
+
+    if value is None:
+        return "نامشخص"
+
+    return f"{value:+,.2f} میلیارد تومان"
+
+
+# =========================================================
+# دریافت اطلاعات بازار
+# =========================================================
+
+def fetch_market():
+
+    data = get_json(MARKET_URL)
+
+    if not data:
+        return []
+
+    rows = extract_list(
+        data,
+        [
+            "marketWatch",
+            "marketwatch",
+            "closingPrice",
+            "closingPrices",
+            "instrument",
+            "data"
+        ]
+    )
+
+    result = []
+
+    for row in rows:
+
+        if not isinstance(row, dict):
+            continue
+
+        ins_code = first_value(
+            row,
+            [
+                "insCode",
+                "instrumentCode",
+                "instrumentID",
+                "instrumentId"
+            ]
+        )
+
+        if not ins_code:
+            continue
+
+        symbol = first_value(
+            row,
+            [
+                "lVal18AFC",
+                "lVal18",
+                "symbol",
+                "Symbol"
+            ],
+            "نامشخص"
+        )
+
+        name = first_value(
+            row,
+            [
+                "lVal30",
+                "instrumentName",
+                "name"
+            ],
+            ""
+        )
+
+        last_price = safe_float(
+            first_value(
+                row,
+                [
+                    "pDrCotVal",
+                    "last",
+                    "lastPrice",
+                    "price"
+                ]
+            )
+        )
+
+        closing_price = safe_float(
+            first_value(
+                row,
+                [
+                    "pClosing",
+                    "closingPrice",
+                    "close"
+                ]
+            )
+        )
+
+        yesterday = safe_float(
+            first_value(
+                row,
+                [
+                    "priceYesterday",
+                    "pYesterday",
+                    "yesterdayPrice"
+                ]
+            )
+        )
+
+        volume = safe_float(
+            first_value(
+                row,
+                [
+                    "qTotTran5J",
+                    "zTotTran",
+                    "tvol",
+                    "volume"
+                ]
+            )
+        )
+
+        value = safe_float(
+            first_value(
+                row,
+                [
+                    "qTotCap",
+                    "value",
+                    "tradeValue"
+                ]
+            )
+        )
+
+        flow = safe_int(
+            first_value(
+                row,
+                [
+                    "flow",
+                    "marketFlow"
+                ]
+            )
+        )
+
+        instrument_type = safe_int(
+            first_value(
+                row,
+                [
+                    "cgrValCot",
+                    "instrumentType",
+                    "type"
+                ]
+            )
+        )
+
+        min_price = safe_float(
+            first_value(
+                row,
+                [
+                    "priceMin",
+                    "minPrice"
+                ]
+            )
+        )
+
+        max_price = safe_float(
+            first_value(
+                row,
+                [
+                    "priceMax",
+                    "maxPrice"
+                ]
+            )
+        )
+
+        if not closing_price or closing_price < MIN_PRICE:
+            continue
+
+        result.append({
+
+            "ins_code": str(ins_code),
+
+            "symbol": str(symbol).strip(),
+
+            "name": str(name).strip(),
+
+            "last": last_price,
+
+            "close": closing_price,
+
+            "yesterday": yesterday,
+
+            "volume": volume,
+
+            "value": value,
+
+            "flow": flow,
+
+            "instrument_type": instrument_type,
+
+            "min_price": min_price,
+
+            "max_price": max_price,
+
+        })
+
+    return result
+
+
+# =========================================================
+# تشخیص نمادهای قابل بررسی
+# =========================================================
+
+def is_stock(item):
+
+    symbol = item.get("symbol", "")
+
+    name = item.get("name", "")
+
+    if not symbol or symbol == "نامشخص":
+        return False
+
+    text = (symbol + " " + name).strip()
+
+    excluded_words = [
+
+        "صندوق",
+
+        "ETF",
+
+        "اختیار",
+
+        "تسه",
+
+        "اوراق",
+
+        "گواهی",
+
+        "سلف",
+
+        "اسناد",
+
+        "حق تقدم",
+
+        "ح .",
+
+        "ح‌",
+
+    ]
+
+    for word in excluded_words:
+
+        if word in text:
+            return False
+
+    # نمادهای دارای مشخصات غیرعادی حذف می‌شوند.
+    if len(symbol) > 25:
+        return False
+
+    flow = item.get("flow")
+
+    if flow is not None and flow not in ALLOWED_FLOWS:
+        return False
+
+    return True
+
+
+# =========================================================
+# دریافت تاریخچه قیمت
+# =========================================================
+
+def fetch_history(ins_code):
+
+    data = get_json(
+        HISTORY_URL.format(ins_code)
+    )
+
+    if not data:
+        return []
+
+    rows = extract_list(
+        data,
+        [
+            "closingPriceDaily",
+            "closingPriceDailyList",
+            "dailyPrices",
+            "data"
+        ]
+    )
+
+    history = []
+
+    for row in rows:
+
+        if not isinstance(row, dict):
+            continue
+
+        close = safe_float(
+            first_value(
+                row,
+                [
+                    "pClosing",
+                    "closingPrice",
+                    "close"
+                ]
+            )
+        )
+
+        if close is None or close <= 0:
+            continue
+
+        volume = safe_float(
+            first_value(
+                row,
+                [
+                    "qTotTran5J",
+                    "zTotTran",
+                    "tvol",
+                    "volume"
+                ]
+            )
+        )
+
+        high = safe_float(
+            first_value(
+                row,
+                [
+                    "priceMax",
+                    "maxPrice",
+                    "high"
+                ]
+            )
+        )
+
+        low = safe_float(
+            first_value(
+                row,
+                [
+                    "priceMin",
+                    "minPrice",
+                    "low"
+                ]
+            )
+        )
+
+        date = first_value(
+            row,
+            [
+                "dEven",
+                "date",
+                "tradeDate"
+            ]
+        )
+
+        history.append({
+
+            "date": date,
+
+            "close": close,
+
+            "volume": volume,
+
+            "high": high if high else close,
+
+            "low": low if low else close,
+
+        })
+
+    # API معمولاً داده جدید را در ابتدای فهرست قرار می‌دهد.
+    # مرتب‌سازی بر اساس تاریخ برای اطمینان انجام می‌شود.
+    history.sort(
+        key=lambda x: str(x["date"] or "")
+    )
+
+    return history[-HISTORY_DAYS:]
+
+
+# =========================================================
+# اطلاعات حقیقی و حقوقی
+# =========================================================
+
+def fetch_money(ins_code):
+
+    data = get_json(
+        CLIENT_URL.format(ins_code)
+    )
+
+    if not data:
+        return None
+
+    rows = extract_list(
+        data,
+        [
+            "clientType",
+            "clientTypes",
+            "clientTypeList",
+            "data"
+        ]
+    )
+
+    if not rows:
+        return None
+
+    row = rows[-1]
+
+    if not isinstance(row, dict):
+        return None
+
+    buy_individual = safe_float(
+        first_value(
+            row,
+            [
+                "Buy_I_Volume",
+                "buyIVolume",
+                "buyIndividualVolume"
+            ]
+        )
+    )
+
+    sell_individual = safe_float(
+        first_value(
+            row,
+            [
+                "Sell_I_Volume",
+                "sellIVolume",
+                "sellIndividualVolume"
+            ]
+        )
+    )
+
+    buy_corporate = safe_float(
+        first_value(
+            row,
+            [
+                "Buy_N_Volume",
+                "buyNVolume",
+                "buyCorporateVolume"
+            ]
+        )
+    )
+
+    sell_corporate = safe_float(
+        first_value(
+            row,
+            [
+                "Sell_N_Volume",
+                "sellNVolume",
+                "sellCorporateVolume"
+            ]
+        )
+    )
+
+    if None in (
+        buy_individual,
+        sell_individual,
+        buy_corporate,
+        sell_corporate
+    ):
+        return None
+
+    buy_individual_value = safe_float(
+        first_value(
+            row,
+            [
+                "Buy_I_Value",
+                "buyIValue"
+            ]
+        )
+    )
+
+    sell_individual_value = safe_float(
+        first_value(
+            row,
+            [
+                "Sell_I_Value",
+                "sellIValue"
+            ]
+        )
+    )
+
+    # اگر ارزش معاملات حقیقی در API موجود نباشد،
+    # ارزش تقریبی با قیمت پایانی محاسبه خواهد شد.
+    return {
+
+        "buy_volume": buy_individual,
+
+        "sell_volume": sell_individual,
+
+        "buy_corporate": buy_corporate,
+
+        "sell_corporate": sell_corporate,
+
+        "buy_value": buy_individual_value,
+
+        "sell_value": sell_individual_value,
+
+    }
+
+
+# =========================================================
+# اندیکاتورهای تکنیکال
+# =========================================================
+
+def ema(values, period):
+
+    if len(values) < period:
+        return None
+
+    multiplier = 2 / (period + 1)
+
+    result = sum(values[:period]) / period
+
+    for value in values[period:]:
+
+        result = (
+            value * multiplier +
+            result * (1 - multiplier)
+        )
+
+    return result
+
+
+def rsi(values, period=14):
+
+    if len(values) < period + 1:
+        return None
+
+    gains = []
+
+    losses = []
+
+    for i in range(1, len(values)):
+
+        change = values[i] - values[i - 1]
+
+        gains.append(max(change, 0))
+
+        losses.append(max(-change, 0))
+
+    avg_gain = sum(gains[:period]) / period
+
+    avg_loss = sum(losses[:period]) / period
+
+    for i in range(period, len(gains)):
+
+        avg_gain = (
+            avg_gain * (period - 1) +
+            gains[i]
+        ) / period
+
+        avg_loss = (
+            avg_loss * (period - 1) +
+            losses[i]
+        ) / period
+
+    if avg_loss == 0:
+
+        if avg_gain == 0:
+            return 50
+
+        return 100
+
+    rs = avg_gain / avg_loss
+
+    return 100 - (100 / (1 + rs))
+
+
+def macd(values):
+
+    if len(values) < 35:
+        return None, None, None
+
+    fast = ema(values, 12)
+
+    slow = ema(values, 26)
+
+    if fast is None or slow is None:
+        return None, None, None
+
+    # محاسبه سری MACD برای سیگنال
+    macd_series = []
+
+    for i in range(26, len(values) + 1):
+
+        part = values[:i]
+
+        e12 = ema(part, 12)
+
+        e26 = ema(part, 26)
+
+        if e12 is not None and e26 is not None:
+
+            macd_series.append(e12 - e26)
+
+    if len(macd_series) < 9:
+        return fast - slow, None, None
+
+    signal = ema(macd_series, 9)
+
+    current = macd_series[-1]
+
+    histogram = (
+        current - signal
+        if signal is not None
+        else None
+    )
+
+    return current, signal, histogram
+
+
+def calculate_atr(history, period=14):
+
+    if len(history) < period + 1:
+        return None
+
+    trs = []
+
+    for i in range(1, len(history)):
+
+        current = history[i]
+
+        previous = history[i - 1]
+
+        high = current["high"]
+
+        low = current["low"]
+
+        previous_close = previous["close"]
+
+        tr = max(
+            high - low,
+            abs(high - previous_close),
+            abs(low - previous_close)
+        )
+
+        trs.append(tr)
+
+    if len(trs) < period:
+        return None
+
+    return sum(trs[-period:]) / period
+
+
+def supertrend(history, period=10, multiplier=3):
+
+    if len(history) < period + 2:
+        return None, None
+
+    atr = calculate_atr(history, period)
+
+    if atr is None:
+        return None, None
+
+    close = history[-1]["close"]
+
+    high = history[-1]["high"]
+
+    low = history[-1]["low"]
+
+    middle = (high + low) / 2
+
+    upper = middle + multiplier * atr
+
+    lower = middle - multiplier * atr
+
+    # جهت روند با توجه به موقعیت قیمت نسبت به باندها
+    if close > upper:
+        return "صعودی", lower
+
+    if close < lower:
+        return "نزولی", upper
+
+    previous_close = history[-2]["close"]
+
+    if close >= previous_close:
+        return "صعودی", lower
+
+    return "نزولی", upper
+
+
+# =========================================================
+# حمایت و مقاومت
+# =========================================================
+
+def calculate_levels(history, price):
+
+    highs = [
+        x["high"]
+        for x in history[-60:]
+        if x["high"] is not None
+    ]
+
+    lows = [
+        x["low"]
+        for x in history[-60:]
+        if x["low"] is not None
+    ]
+
+    resistances = sorted(
+        set(
+            x for x in highs
+            if x > price
+        )
+    )
+
+    supports = sorted(
+        set(
+            x for x in lows
+            if x < price
+        ),
+        reverse=True
+    )
+
+    resistance = (
+        resistances[0]
+        if resistances
+        else None
+    )
+
+    support = (
+        supports[0]
+        if supports
+        else None
+    )
+
+    return support, resistance, supports, resistances
+
+
+# =========================================================
+# تارگت‌های فیبوناچی و مقاومت
+# =========================================================
+
+def calculate_targets(history, price):
+
+    targets = []
+
+    # مقاومت‌های معتبر بالای قیمت
+    support, resistance, supports, resistances = (
+        calculate_levels(history, price)
+    )
+
+    for level in resistances:
+
+        if level > price:
+            targets.append(level)
+
+    # موج معتبر اخیر
+    recent = history[-60:]
+
+    if len(recent) >= 20:
+
+        lows = [
+            x["low"]
+            for x in recent
+            if x["low"] is not None
+        ]
+
+        highs = [
+            x["high"]
+            for x in recent
+            if x["high"] is not None
+        ]
+
+        if lows and highs:
+
+            impulse_low = min(lows)
+
+            impulse_high = max(highs)
+
+            wave = impulse_high - impulse_low
+
+            if wave > 0 and impulse_high > price:
+
+                # امتداد فیبوناچی از سقف موج
+                fib_1272 = (
+                    impulse_high + wave * 0.272
+                )
+
+                fib_1618 = (
+                    impulse_high + wave * 0.618
+                )
+
+                if fib_1272 > price:
+                    targets.append(fib_1272)
+
+                if fib_1618 > price:
+                    targets.append(fib_1618)
+
+    # حذف اهداف نزدیک و نامعتبر
+    valid = []
+
+    for target in targets:
+
+        if target is None:
+            continue
+
+        if target <= price:
+            continue
+
+        if target > price * 1.50:
+            continue
+
+        valid.append(target)
+
+    valid.sort()
+
+    unique = []
+
+    for target in valid:
+
+        if not unique:
+
+            unique.append(target)
+
+        elif target > unique[-1] * 1.005:
+
+            unique.append(target)
+
+    return unique[:3]
+
+
+# =========================================================
+# حد ضرر
+# =========================================================
+
+def calculate_stop(history, price, supertrend_value):
+
+    candidates = []
+
+    support, resistance, supports, resistances = (
+        calculate_levels(history, price)
+    )
+
+    if support and support < price:
+        candidates.append(support)
+
+    if (
+        supertrend_value is not None
+        and supertrend_value < price
+    ):
+        candidates.append(supertrend_value)
+
+    atr = calculate_atr(history)
+
+    if atr is not None:
+
+        candidates.append(
+            price - (1.8 * atr)
+        )
+
+    valid = [
+        x for x in candidates
+        if x > 0 and x < price
+    ]
+
+    if not valid:
+        return None
+
+    # نزدیک‌ترین حمایت معتبر زیر قیمت
+    stop = max(valid)
+
+    # حد ضرر بیش از حد نزدیک یا دور نباشد
+    if (price - stop) / price > 0.15:
+
+        stop = price * 0.92
+
+    if stop >= price:
+        return None
+
+    return stop
+
+
+# =========================================================
+# محاسبه قدرت خریدار
+# =========================================================
+
+def calculate_buyer_power(money):
+
+    if not money:
+        return None
+
+    buy = money.get("buy_volume")
+
+    sell = money.get("sell_volume")
+
+    if buy is None or sell is None:
+        return None
+
+    if buy <= 0 or sell <= 0:
+        return None
+
+    return buy / sell
+
+
+# =========================================================
+# محاسبه ورود پول حقیقی
+# =========================================================
+
+def calculate_net_money(money, price):
+
+    if not money:
+        return None
+
+    buy_value = money.get("buy_value")
+
+    sell_value = money.get("sell_value")
+
+    if (
+        buy_value is not None
+        and sell_value is not None
+    ):
+
+        net = buy_value - sell_value
+
+        return net / 10_000_000_000
+
+    buy_volume = money.get("buy_volume")
+
+    sell_volume = money.get("sell_volume")
+
+    if buy_volume is None or sell_volume is None:
+        return None
+
+    # قیمت به ریال و خروجی میلیارد تومان
+    net = (buy_volume - sell_volume) * price
+
+    return net / 10_000_000_000
+
+
+# =========================================================
+# نسبت حجم معاملات
+# =========================================================
+
+def calculate_volume_ratio(history, current_volume):
+
+    if current_volume is None:
+        return None
+
+    # فقط روزهای قبلی؛ حجم روز جاری وارد میانگین نمی‌شود.
+    previous_volumes = [
+
+        x["volume"]
+
+        for x in history[:-1]
+
+        if x["volume"] is not None
+        and x["volume"] > 0
+
+    ]
+
+    if len(previous_volumes) < 10:
+        return None
+
+    avg_volume = sum(
+        previous_volumes[-20:]
+    ) / len(previous_volumes[-20:])
+
+    if avg_volume <= 0:
+        return None
+
+    return current_volume / avg_volume
+
+
+# =========================================================
+# امتیازدهی نرمال‌شده
+# =========================================================
 
 def clamp(value, minimum=0, maximum=100):
 
@@ -120,1637 +1220,1135 @@ def clamp(value, minimum=0, maximum=100):
     )
 
 
-def percent(a, b):
+def money_score(net_money, buyer_power):
 
-    if b == 0:
-        return 0
+    if net_money is None:
+        return None
 
-    return ((a - b) / b) * 100
+    score = 50
+
+    if net_money > 0:
+
+        score += min(
+            30,
+            math.log10(net_money + 1) * 12
+        )
+
+    elif net_money < 0:
+
+        score -= min(
+            35,
+            math.log10(abs(net_money) + 1) * 12
+        )
+
+    if buyer_power is not None:
+
+        if buyer_power >= 2:
+            score += 15
+
+        elif buyer_power >= 1.3:
+            score += 8
+
+        elif buyer_power < 0.8:
+            score -= 15
+
+    return clamp(score)
 
 
-# =====================================================
-# BALE
-# =====================================================
+def rsi_score(current_rsi, previous_rsi):
+
+    if current_rsi is None:
+        return None
+
+    score = 50
+
+    if 35 <= current_rsi <= 55:
+
+        score += 25
+
+    elif 55 < current_rsi <= 65:
+
+        score += 20
+
+    elif 65 < current_rsi <= 70:
+
+        score += 10
+
+    elif current_rsi > 75:
+
+        score -= 15
+
+    elif current_rsi < 30:
+
+        score -= 10
+
+    if (
+        previous_rsi is not None
+        and current_rsi > previous_rsi
+    ):
+
+        score += 10
+
+    return clamp(score)
+
+
+def trend_score(ema20, ema50, price, supertrend_direction):
+
+    if (
+        ema20 is None
+        or ema50 is None
+        or price is None
+    ):
+        return None
+
+    score = 50
+
+    if price > ema20:
+        score += 15
+
+    else:
+        score -= 10
+
+    if ema20 > ema50:
+        score += 20
+
+    else:
+        score -= 15
+
+    if supertrend_direction == "صعودی":
+        score += 15
+
+    elif supertrend_direction == "نزولی":
+        score -= 20
+
+    return clamp(score)
+
+
+def volume_score(volume_ratio):
+
+    if volume_ratio is None:
+        return None
+
+    if volume_ratio >= 3:
+        return 100
+
+    if volume_ratio >= 2:
+        return 90
+
+    if volume_ratio >= 1.5:
+        return 80
+
+    if volume_ratio >= 1.2:
+        return 70
+
+    if volume_ratio >= 1:
+        return 60
+
+    if volume_ratio >= 0.7:
+        return 45
+
+    return 25
+
+
+def position_score(price, support, resistance):
+
+    if price is None:
+        return None
+
+    score = 50
+
+    if support:
+
+        distance = (
+            (price - support) / price
+        ) * 100
+
+        if 0 <= distance <= 5:
+            score += 25
+
+        elif distance <= 10:
+            score += 15
+
+    if resistance:
+
+        distance = (
+            (resistance - price) / price
+        ) * 100
+
+        if 0 < distance < 3:
+            score -= 20
+
+        elif distance < 7:
+            score -= 10
+
+        elif distance > 12:
+            score += 10
+
+    return clamp(score)
+
+
+def weighted_score(components):
+
+    weights = {
+
+        "money": 0.25,
+
+        "momentum": 0.20,
+
+        "trend": 0.20,
+
+        "volume": 0.15,
+
+        "position": 0.20,
+
+    }
+
+    numerator = 0
+
+    denominator = 0
+
+    for key, weight in weights.items():
+
+        value = components.get(key)
+
+        if value is None:
+            continue
+
+        numerator += value * weight
+
+        denominator += weight
+
+    if denominator == 0:
+        return None
+
+    return round(
+        numerator / denominator
+    )
+
+
+# =========================================================
+# موتور شکارچی کف
+# =========================================================
+
+def bottom_hunter(
+    price,
+    history,
+    rsi_value,
+    previous_rsi,
+    volume_ratio,
+    net_money,
+    buyer_power,
+    support,
+    resistance,
+    trend_direction
+):
+
+    score = 0
+
+    reasons = []
+
+    if support:
+
+        distance = (
+            (price - support) / price
+        ) * 100
+
+        if 0 <= distance <= 5:
+
+            score += 20
+
+            reasons.append("نزدیک حمایت")
+
+        elif distance <= 10:
+
+            score += 10
+
+    if rsi_value is not None:
+
+        if 35 <= rsi_value <= 55:
+
+            score += 20
+
+            reasons.append("RSI مناسب شکار کف")
+
+        if (
+            previous_rsi is not None
+            and rsi_value > previous_rsi
+        ):
+
+            score += 10
+
+            reasons.append("بهبود RSI")
+
+    if net_money is not None:
+
+        if net_money > 0:
+
+            score += 20
+
+            reasons.append("ورود پول حقیقی")
+
+        else:
+
+            score -= 10
+
+    if buyer_power is not None:
+
+        if buyer_power >= 2:
+
+            score += 15
+
+            reasons.append("قدرت بالای خریدار")
+
+    if volume_ratio is not None:
+
+        if volume_ratio >= 1.5:
+
+            score += 15
+
+            reasons.append("افزایش حجم")
+
+    if trend_direction == "صعودی":
+
+        score += 10
+
+    return clamp(score), reasons
+
+
+# =========================================================
+# موتور شکارچی روند
+# =========================================================
+
+def trend_hunter(
+    price,
+    ema20,
+    ema50,
+    rsi_value,
+    volume_ratio,
+    net_money,
+    buyer_power,
+    supertrend_direction,
+    resistance
+):
+
+    score = 0
+
+    reasons = []
+
+    if ema20 and price > ema20:
+
+        score += 15
+
+        reasons.append("قیمت بالای EMA20")
+
+    if ema20 and ema50 and ema20 > ema50:
+
+        score += 20
+
+        reasons.append("EMA20 بالای EMA50")
+
+    if supertrend_direction == "صعودی":
+
+        score += 20
+
+        reasons.append("سوپرترند صعودی")
+
+    if rsi_value is not None:
+
+        if 50 <= rsi_value <= 70:
+
+            score += 15
+
+            reasons.append("مومنتوم مثبت")
+
+    if volume_ratio is not None:
+
+        if volume_ratio >= 1.5:
+
+            score += 10
+
+            reasons.append("حجم تأییدکننده")
+
+    if net_money is not None and net_money > 0:
+
+        score += 10
+
+        reasons.append("ورود پول حقیقی")
+
+    if buyer_power is not None and buyer_power >= 1.5:
+
+        score += 10
+
+        reasons.append("قدرت خریدار")
+
+    if resistance:
+
+        distance = (
+            (resistance - price) / price
+        ) * 100
+
+        if distance >= 5:
+
+            score += 10
+
+        elif distance < 2:
+
+            score -= 15
+
+            reasons.append("نزدیک مقاومت")
+
+    return clamp(score), reasons
+
+
+# =========================================================
+# تحلیل کامل هر نماد
+# =========================================================
+
+def analyze_stock(item):
+
+    try:
+
+        ins_code = item["ins_code"]
+
+        history = fetch_history(ins_code)
+
+        if len(history) < MIN_HISTORY:
+
+            return None
+
+        closes = [
+            x["close"]
+            for x in history
+        ]
+
+        price = item["close"]
+
+        if not closes or price <= 0:
+            return None
+
+        # هماهنگ‌سازی قیمت روز جاری با MarketWatch
+        if item.get("close") is not None:
+
+            if history[-1]["date"] is None:
+                closes[-1] = price
+
+        ema20 = ema(closes, 20)
+
+        ema50 = ema(closes, 50)
+
+        current_rsi = rsi(closes)
+
+        previous_rsi = rsi(closes[:-1])
+
+        macd_value, macd_signal, macd_hist = (
+            macd(closes)
+        )
+
+        supertrend_direction, supertrend_value = (
+            supertrend(history)
+        )
+
+        support, resistance, supports, resistances = (
+            calculate_levels(history, price)
+        )
+
+        money = fetch_money(ins_code)
+
+        net_money = calculate_net_money(
+            money,
+            price
+        )
+
+        buyer_power = calculate_buyer_power(
+            money
+        )
+
+        volume_ratio = calculate_volume_ratio(
+            history,
+            item.get("volume")
+        )
+
+        # اندیکاتورهای مستقل
+        money_component = money_score(
+            net_money,
+            buyer_power
+        )
+
+        momentum_component = rsi_score(
+            current_rsi,
+            previous_rsi
+        )
+
+        trend_component = trend_score(
+            ema20,
+            ema50,
+            price,
+            supertrend_direction
+        )
+
+        volume_component = volume_score(
+            volume_ratio
+        )
+
+        position_component = position_score(
+            price,
+            support,
+            resistance
+        )
+
+        components = {
+
+            "money": money_component,
+
+            "momentum": momentum_component,
+
+            "trend": trend_component,
+
+            "volume": volume_component,
+
+            "position": position_component,
+
+        }
+
+        general_score = weighted_score(
+            components
+        )
+
+        bottom_score, bottom_reasons = bottom_hunter(
+
+            price,
+
+            history,
+
+            current_rsi,
+
+            previous_rsi,
+
+            volume_ratio,
+
+            net_money,
+
+            buyer_power,
+
+            support,
+
+            resistance,
+
+            supertrend_direction
+
+        )
+
+        trend_score_value, trend_reasons = trend_hunter(
+
+            price,
+
+            ema20,
+
+            ema50,
+
+            current_rsi,
+
+            volume_ratio,
+
+            net_money,
+
+            buyer_power,
+
+            supertrend_direction,
+
+            resistance
+
+        )
+
+        # انتخاب مسیر اصلی
+        if bottom_score >= 65 and bottom_score >= trend_score_value:
+
+            category = "شروع روند"
+
+            selected_score = bottom_score
+
+            reasons = bottom_reasons
+
+        elif trend_score_value >= 65:
+
+            category = "ادامه روند"
+
+            selected_score = trend_score_value
+
+            reasons = trend_reasons
+
+        else:
+
+            category = "نیازمند بررسی"
+
+            selected_score = max(
+                bottom_score,
+                trend_score_value
+            )
+
+            reasons = (
+                bottom_reasons
+                if bottom_score >= trend_score_value
+                else trend_reasons
+            )
+
+        targets = calculate_targets(
+            history,
+            price
+        )
+
+        stop = calculate_stop(
+            history,
+            price,
+            supertrend_value
+        )
+
+        target1 = targets[0] if len(targets) > 0 else None
+
+        target2 = targets[1] if len(targets) > 1 else None
+
+        target3 = targets[2] if len(targets) > 2 else None
+
+        upside = None
+
+        if target1 is not None:
+
+            upside = (
+                (target1 - price) / price
+            ) * 100
+
+        risk = None
+
+        if stop is not None:
+
+            risk = (
+                (price - stop) / price
+            ) * 100
+
+        reward_risk = None
+
+        if (
+            upside is not None
+            and risk is not None
+            and risk > 0
+        ):
+
+            reward_risk = upside / risk
+
+        # کنترل کیفیت داده
+        quality_items = [
+
+            item.get("volume") is not None,
+
+            current_rsi is not None,
+
+            ema20 is not None,
+
+            ema50 is not None,
+
+            volume_ratio is not None,
+
+            net_money is not None,
+
+        ]
+
+        quality = round(
+            sum(quality_items) /
+            len(quality_items) * 100
+        )
+
+        return {
+
+            "symbol": item["symbol"],
+
+            "name": item["name"],
+
+            "price": price,
+
+            "category": category,
+
+            "score": selected_score,
+
+            "general_score": general_score,
+
+            "bottom_score": bottom_score,
+
+            "trend_score": trend_score_value,
+
+            "net_money": net_money,
+
+            "buyer_power": buyer_power,
+
+            "rsi": current_rsi,
+
+            "previous_rsi": previous_rsi,
+
+            "macd": macd_value,
+
+            "macd_signal": macd_signal,
+
+            "macd_hist": macd_hist,
+
+            "supertrend": supertrend_direction,
+
+            "volume_ratio": volume_ratio,
+
+            "support": support,
+
+            "resistance": resistance,
+
+            "target1": target1,
+
+            "target2": target2,
+
+            "target3": target3,
+
+            "stop": stop,
+
+            "upside": upside,
+
+            "risk": risk,
+
+            "reward_risk": reward_risk,
+
+            "quality": quality,
+
+            "reasons": reasons,
+
+            "industry": "کد صنعت: نامشخص",
+
+        }
+
+    except Exception as exc:
+
+        logging.warning(
+            "Analyze failed: %s | %s",
+            item.get("symbol"),
+            exc
+        )
+
+        return None
+
+
+# =========================================================
+# ارسال پیام به بله
+# =========================================================
 
 def send_bale(message):
 
     if not BALE_TOKEN or not BALE_CHAT_ID:
 
-        print("ERROR: BALE CONFIGURATION")
+        logging.error(
+            "BALE_TOKEN یا BALE_CHAT_ID تنظیم نشده است."
+        )
 
         return False
 
     url = (
-        f"https://tapi.bale.ai/bot"
-        f"{BALE_TOKEN}/sendMessage"
+        "https://tapi.bale.ai/bot"
+        + BALE_TOKEN
+        + "/sendMessage"
     )
+
+    # جلوگیری از رد شدن پیام‌های بلند
+    chunks = []
+
+    while len(message) > 3500:
+
+        cut = message.rfind(
+            "\n",
+            0,
+            3500
+        )
+
+        if cut <= 0:
+            cut = 3500
+
+        chunks.append(
+            message[:cut]
+        )
+
+        message = message[cut:].strip()
+
+    if message:
+        chunks.append(message)
 
     success = True
 
-    for i in range(0, len(message), 3500):
+    for chunk in chunks:
 
         try:
 
-            response = requests.post(
+            response = SESSION.post(
+
                 url,
+
                 json={
+
                     "chat_id": BALE_CHAT_ID,
-                    "text": message[i:i+3500]
+
+                    "text": chunk,
+
                 },
-                timeout=25
+
+                timeout=REQUEST_TIMEOUT
+
             )
 
-            result = response.json()
+            if response.status_code != 200:
 
-            if not result.get("ok", False):
-
-                print("BALE ERROR:", result)
+                logging.error(
+                    "Bale error: %s",
+                    response.text
+                )
 
                 success = False
 
-        except Exception as e:
+            time.sleep(0.5)
 
-            print("BALE ERROR:", str(e))
+        except Exception as exc:
+
+            logging.error(
+                "Bale send failed: %s",
+                exc
+            )
 
             success = False
 
     return success
 
 
-# =====================================================
-# MARKET WATCH
-# =====================================================
-
-def fetch_market():
-
-    params = [
-        ("market", "0"),
-        ("industrialGroup", ""),
-        ("withBestLimits", "false"),
-        ("showTraded", "false"),
-        ("hEven", "0"),
-        ("RefID", "0")
-    ]
-
-    for i in range(9):
-
-        params.append(
-            (f"paperTypes[{i}]", str(i+1))
-        )
-
-    data = get_session().get(
-        MARKET_URL,
-        params=params,
-        timeout=35
-    ).json()
-
-    return data.get("marketwatch", [])
-
-
-# =====================================================
-# FILTER STOCKS
-# =====================================================
-
-def filter_stocks(market):
-
-    stocks = []
-
-    for item in market:
-
-        symbol = str(
-            item.get("lva")
-            or item.get("lVal18AFC")
-            or ""
-        ).strip()
-
-        ins_code = item.get("insCode")
-
-        flow = int(
-            num(item.get("flow", -1))
-        )
-
-        stock_type = int(
-            num(
-                item.get("yVal")
-                or item.get("yval")
-                or -1
-            )
-        )
-
-        price = get_value(
-            item,
-            ["pl", "pDrCotVal", "pdv"]
-        )
-
-        volume = get_value(
-            item,
-            ["qTotTran5J", "tvol"]
-        )
-
-        if not symbol or not ins_code:
-            continue
-
-        # فقط بورس، فرابورس و بازار پایه
-
-        if flow not in ALLOWED_FLOWS:
-            continue
-
-        # فقط سهام عادی؛ حذف صندوق و سایر ابزارها
-
-        if stock_type != STOCK_TYPE:
-            continue
-
-        if price <= 0:
-            continue
-
-        stocks.append({
-
-            "symbol": symbol,
-
-            "insCode": ins_code,
-
-            "price": price,
-
-            "volume": volume,
-
-            "flow": flow,
-
-            "industry": str(
-                item.get("csv")
-                or item.get("cSecVal")
-                or "نامشخص"
-            ).strip()
-
-        })
-
-    return stocks
-
-
-# =====================================================
-# HISTORY
-# =====================================================
-
-def fetch_history(ins_code):
-
-    try:
-
-        data = get_json(
-            HISTORY_URL.format(ins_code)
-        )
-
-        history = data.get(
-            "closingPriceDaily",
-            []
-        )
-
-        return sorted(
-            history,
-            key=lambda x: x.get("dEven", 0)
-        )
-
-    except Exception as e:
-
-        print("HISTORY ERROR:", ins_code, str(e))
-
-        return []
-
-
-# =====================================================
-# REAL MONEY FLOW
-# =====================================================
-
-def fetch_money(ins_code):
-
-    try:
-
-        data = get_json(
-            MONEY_URL.format(ins_code)
-        )
-
-        result = data.get("clientType")
-
-        if isinstance(result, list):
-
-            return result[-1] if result else {}
-
-        if isinstance(result, dict):
-
-            return result
-
-        return {}
-
-    except Exception as e:
-
-        print("MONEY ERROR:", ins_code, str(e))
-
-        return {}
-
-
-def analyze_money(data, price):
-
-    result = {
-
-        "score": 0,
-
-        "net_money": 0,
-
-        "power": 0,
-
-        "valid": False,
-
-        "status": "نامشخص"
-
-    }
-
-    if not isinstance(data, dict):
-        return result
-
-    buy_volume = get_value(
-        data,
-        ["buy_I_Volume"]
-    )
-
-    sell_volume = get_value(
-        data,
-        ["sell_I_Volume"]
-    )
-
-    buy_count = get_value(
-        data,
-        ["buy_CountI", "buy_I_Count"]
-    )
-
-    sell_count = get_value(
-        data,
-        ["sell_CountI", "sell_I_Count"]
-    )
-
-    if buy_volume <= 0 or sell_volume <= 0:
-
-        return result
-
-    buy_value = get_value(
-        data,
-        ["buy_I_Value"]
-    )
-
-    sell_value = get_value(
-        data,
-        ["sell_I_Value"]
-    )
-
-    # در صورت نبود ارزش، تخمین با قیمت
-
-    if buy_value > 0 and sell_value > 0:
-
-        net_money = buy_value - sell_value
-
-    else:
-
-        net_money = (
-            buy_volume - sell_volume
-        ) * price
-
-    avg_buy = (
-        buy_volume / buy_count
-        if buy_count > 0 else 0
-    )
-
-    avg_sell = (
-        sell_volume / sell_count
-        if sell_count > 0 else 0
-    )
-
-    power = (
-        avg_buy / avg_sell
-        if avg_sell > 0 else 0
-    )
-
-    score = 0
-
-    if net_money > 0:
-        score += 15
-
-    if power >= 2:
-        score += 15
-
-    elif power >= 1.5:
-        score += 12
-
-    elif power >= 1:
-        score += 7
-
-    result.update({
-
-        "score": score,
-
-        "net_money": net_money,
-
-        "power": power,
-
-        "valid": True,
-
-        "status": (
-            "ورود پول"
-            if net_money > 0
-            else "خروج پول"
-        )
-
-    })
-
-    return result
-
-
-# =====================================================
-# EMA
-# =====================================================
-
-def ema(values, period):
-
-    if len(values) < period:
-        return []
-
-    multiplier = 2 / (period + 1)
-
-    result = [
-        sum(values[:period]) / period
-    ]
-
-    for value in values[period:]:
-
-        result.append(
-            value * multiplier
-            + result[-1] * (1-multiplier)
-        )
-
-    return result
-
-
-# =====================================================
-# RSI
-# =====================================================
-
-def calculate_rsi(values, period=14):
-
-    if len(values) < period + 1:
-        return 50
-
-    changes = [
-
-        values[i] - values[i-1]
-
-        for i in range(1, len(values))
-
-    ]
-
-    gains = [
-        max(x, 0) for x in changes
-    ]
-
-    losses = [
-        abs(min(x, 0)) for x in changes
-    ]
-
-    avg_gain = sum(gains[:period]) / period
-
-    avg_loss = sum(losses[:period]) / period
-
-    for i in range(period, len(changes)):
-
-        avg_gain = (
-            avg_gain * (period-1)
-            + gains[i]
-        ) / period
-
-        avg_loss = (
-            avg_loss * (period-1)
-            + losses[i]
-        ) / period
-
-    if avg_loss == 0:
-        return 100
-
-    rs = avg_gain / avg_loss
-
-    return 100 - (100 / (1+rs))
-
-
-# =====================================================
-# MACD
-# =====================================================
-
-def calculate_macd(values):
-
-    fast = ema(values, 12)
-
-    slow = ema(values, 26)
-
-    if not fast or not slow:
-
-        return 0, 0, 0
-
-    aligned = slow[-len(fast):]
-
-    macd_line = [
-
-        a-b
-
-        for a, b in zip(fast, aligned)
-
-    ]
-
-    signal = ema(macd_line, 9)
-
-    if not signal:
-
-        return macd_line[-1], 0, 0
-
-    histogram = (
-        macd_line[-1] - signal[-1]
-    )
-
-    return (
-        macd_line[-1],
-        signal[-1],
-        histogram
-    )
-
-
-# =====================================================
-# ATR
-# =====================================================
-
-def calculate_atr(
-    highs,
-    lows,
-    closes,
-    period=10
-):
-
-    tr = []
-
-    for i in range(1, len(closes)):
-
-        value = max(
-
-            highs[i]-lows[i],
-
-            abs(highs[i]-closes[i-1]),
-
-            abs(lows[i]-closes[i-1])
-
-        )
-
-        tr.append(value)
-
-    if len(tr) < period:
-        return []
-
-    result = [
-        sum(tr[:period])/period
-    ]
-
-    for value in tr[period:]:
-
-        result.append(
-
-            (
-                result[-1]*(period-1)
-                + value
-            ) / period
-
-        )
-
-    return result
-
-
-# =====================================================
-# SUPERTREND
-# =====================================================
-
-def calculate_supertrend(
-    highs,
-    lows,
-    closes,
-    period=10,
-    multiplier=3
-):
-
-    atr = calculate_atr(
-        highs,
-        lows,
-        closes,
-        period
-    )
-
-    if not atr:
-        return None
-
-    offset = len(closes)-len(atr)
-
-    upper = []
-
-    lower = []
-
-    trends = []
-
-    for i, current_atr in enumerate(atr):
-
-        index = offset+i
-
-        middle = (
-            highs[index]+lows[index]
-        )/2
-
-        basic_upper = (
-            middle+multiplier*current_atr
-        )
-
-        basic_lower = (
-            middle-multiplier*current_atr
-        )
-
-        if i == 0:
-
-            upper.append(basic_upper)
-
-            lower.append(basic_lower)
-
-            trends.append(1)
-
-            continue
-
-        previous_close = closes[index-1]
-
-        final_upper = (
-
-            min(basic_upper, upper[-1])
-
-            if previous_close <= upper[-1]
-
-            else basic_upper
-
-        )
-
-        final_lower = (
-
-            max(basic_lower, lower[-1])
-
-            if previous_close >= lower[-1]
-
-            else basic_lower
-
-        )
-
-        if trends[-1] == 1:
-
-            current_trend = (
-
-                -1
-
-                if closes[index] < final_lower
-
-                else 1
-
-            )
-
-        else:
-
-            current_trend = (
-
-                1
-
-                if closes[index] > final_upper
-
-                else -1
-
-            )
-
-        upper.append(final_upper)
-
-        lower.append(final_lower)
-
-        trends.append(current_trend)
-
-    return {
-
-        "trend": trends[-1],
-
-        "previous": trends[-2],
-
-        "line": (
-
-            lower[-1]
-
-            if trends[-1] == 1
-
-            else upper[-1]
-
-        )
-
-    }
-
-
-# =====================================================
-# MOMENTUM
-# =====================================================
-
-def analyze_momentum(closes):
-
-    rsi = calculate_rsi(closes)
-
-    previous_rsi = calculate_rsi(
-        closes[:-1]
-    )
-
-    macd, signal, histogram = calculate_macd(
-        closes
-    )
-
-    score = 0
-
-    if 50 <= rsi <= 65:
-        score += 10
-
-    elif 45 <= rsi < 50:
-        score += 6
-
-    elif 65 < rsi <= 75:
-        score += 7
-
-    if rsi > previous_rsi:
-        score += 5
-
-    if macd > signal:
-        score += 7
-
-    if histogram > 0:
-        score += 3
-
-    return {
-
-        "score": score,
-
-        "rsi": rsi,
-
-        "macd": macd,
-
-        "signal": signal,
-
-        "histogram": histogram
-
-    }
-
-
-# =====================================================
-# PRICE STRUCTURE
-# =====================================================
-
-def analyze_structure(
-    closes,
-    highs,
-    lows,
-    volumes
-):
-
-    ema20 = ema(closes, 20)
-
-    ema50 = ema(closes, 50)
-
-    if not ema20 or not ema50:
-        return None
-
-    avg_volume = (
-        sum(volumes[-21:-1])/20
-    )
-
-    volume_ratio = (
-
-        volumes[-1]/avg_volume
-
-        if avg_volume > 0
-
-        else 0
-
-    )
-
-    high20 = max(highs[-21:-1])
-
-    low20 = min(lows[-21:-1])
-
-    high50 = max(highs[-51:-1])
-
-    current = closes[-1]
-
-    distance = percent(
-        current,
-        high20
-    )
-
-    return {
-
-        "ema20": ema20[-1],
-
-        "ema50": ema50[-1],
-
-        "volume_ratio": volume_ratio,
-
-        "high20": high20,
-
-        "high50": high50,
-
-        "low20": low20,
-
-        "distance": distance,
-
-        "bullish": (
-
-            current > ema20[-1]
-
-            and ema20[-1] > ema50[-1]
-
-        )
-
-    }
-
-
-# =====================================================
-# START HUNTER SCORE
-# =====================================================
-
-def start_score(
-    money,
-    momentum,
-    supertrend,
-    structure
-):
-
-    score = 0
-
-    score += money["score"]
-
-    score += momentum["score"]
-
-    score += supertrend["score"]
-
-    distance_from_high = structure["distance"]
-
-    volume = structure["volume_ratio"]
-
-    if -8 <= distance_from_high <= 0:
-        score += 10
-
-    elif 0 < distance_from_high <= 2:
-        score += 8
-
-    elif -15 <= distance_from_high < -8:
-        score += 6
-
-    if volume >= 2:
-        score += 10
-
-    elif volume >= 1.5:
-        score += 7
-
-    elif volume >= 1:
-        score += 4
-
-    return int(clamp(score, 0, 99))
-
-
-# =====================================================
-# TREND HUNTER SCORE
-# =====================================================
-
-def trend_score(
-    money,
-    momentum,
-    supertrend,
-    structure
-):
-
-    score = 0
-
-    score += money["score"]
-
-    score += momentum["score"]
-
-    if supertrend["trend"] == 1:
-        score += 25
-
-    if structure["bullish"]:
-        score += 10
-
-    if structure["volume_ratio"] >= 1.5:
-        score += 10
-
-    elif structure["volume_ratio"] >= 1:
-        score += 5
-
-    return int(clamp(score, 0, 99))
-
-
-# =====================================================
-# PIVOT
-# =====================================================
-
-def find_pivots(values, radius=3, mode="high"):
-
-    pivots = []
-
-    for i in range(
-        radius,
-        len(values)-radius
-    ):
-
-        window = values[
-            i-radius:i+radius+1
-        ]
-
-        if mode == "high":
-
-            if values[i] == max(window):
-
-                pivots.append(
-                    (i, values[i])
-                )
-
-        else:
-
-            if values[i] == min(window):
-
-                pivots.append(
-                    (i, values[i])
-                )
-
-    return pivots
-
-
-# =====================================================
-# TARGETS
-# =====================================================
-
-def calculate_targets(
-    highs,
-    lows,
-    closes,
-    supertrend_line
-):
-
-    current = closes[-1]
-
-    recent_highs = highs[-60:]
-
-    recent_lows = lows[-60:]
-
-    hp = find_pivots(
-        recent_highs,
-        3,
-        "high"
-    )
-
-    lp = find_pivots(
-        recent_lows,
-        3,
-        "low"
-    )
-
-    resistances = [
-
-        value
-
-        for _, value in hp
-
-        if value > current
-
-    ]
-
-    target1 = (
-
-        min(resistances)
-
-        if resistances
-
-        else 0
-
-    )
-
-    impulse_low = 0
-
-    impulse_high = 0
-
-    if hp:
-
-        last_index, last_high = hp[-1]
-
-        previous_lows = [
-
-            (i, value)
-
-            for i, value in lp
-
-            if i < last_index
-
-        ]
-
-        if previous_lows:
-
-            impulse_low = previous_lows[-1][1]
-
-            impulse_high = last_high
-
-    if impulse_high <= impulse_low:
-
-        impulse_low = min(recent_lows)
-
-        impulse_high = max(recent_highs)
-
-    wave = impulse_high-impulse_low
-
-    target2 = (
-
-        impulse_low+wave*1.272
-
-        if wave > 0
-
-        else 0
-
-    )
-
-    target3 = (
-
-        impulse_low+wave*1.618
-
-        if wave > 0
-
-        else 0
-
-    )
-
-    if target2 <= current:
-        target2 = 0
-
-    if target3 <= current:
-        target3 = 0
-
-    if target1 <= current:
-        target1 = 0
-
-    supports = [
-
-        x
-
-        for x in [
-
-            supertrend_line,
-
-            min(recent_lows[-20:])
-
-        ]
-
-        if 0 < x < current
-
-    ]
-
-    stop = (
-
-        max(supports)
-
-        if supports
-
-        else 0
-
-    )
-
-    return {
-
-        "target1": target1,
-
-        "target2": target2,
-
-        "target3": target3,
-
-        "stop": stop
-
-    }
-
-
-# =====================================================
-# CLASSIFICATION
-# =====================================================
-
-def classify(
-    start,
-    trend,
-    supertrend,
-    structure
-):
-
-    if (
-
-        trend >= 65
-
-        and supertrend["trend"] == 1
-
-        and structure["bullish"]
-
-    ):
-
-        return "ادامه روند صعودی"
-
-    if (
-
-        start >= 65
-
-        and supertrend["trend"] == 1
-
-    ):
-
-        return "شروع روند صعودی"
-
-    if (
-
-        start >= 55
-
-        and supertrend["trend"] == -1
-
-    ):
-
-        return "آماده تغییر روند - تأیید نشده"
-
-    if trend >= 55:
-
-        return "روند صعودی در حال بررسی"
-
-    return "نامشخص / بررسی"
-
-
-# =====================================================
-# SYMBOL ANALYSIS
-# =====================================================
-
-def analyze_symbol(stock):
+# =========================================================
+# ساخت گزارش
+# =========================================================
+
+def report_line(stock, index):
 
     symbol = stock["symbol"]
 
-    ins_code = stock["insCode"]
+    category = stock["category"]
 
-    current_price = stock["price"]
+    score = stock["score"]
 
-    history = fetch_history(ins_code)
+    price = stock["price"]
 
-    if len(history) < MIN_HISTORY:
-        return None
+    lines = [
 
-    closes = []
+        f"{index}. 🟢 {symbol}",
 
-    highs = []
+        f"امتیاز: {score}/100 | {category}",
 
-    lows = []
+        f"قیمت: {format_number(price)}",
 
-    volumes = []
+        f"پول حقیقی: {format_money(stock['net_money'])}",
 
-    for item in history:
+        f"قدرت خریدار: "
+        f"{stock['buyer_power']:.2f}"
+        if stock["buyer_power"] is not None
+        else "قدرت خریدار: نامشخص",
 
-        close = get_value(
-            item,
-            ["pClosing", "pDrCotVal"]
+        f"RSI: "
+        f"{stock['rsi']:.1f}"
+        if stock["rsi"] is not None
+        else "RSI: نامشخص",
+
+        f"حجم نسبت به میانگین: "
+        f"{stock['volume_ratio']:.2f} برابر"
+        if stock["volume_ratio"] is not None
+        else "حجم نسبت به میانگین: نامشخص",
+
+        f"سوپرترند: {stock['supertrend'] or 'نامشخص'}",
+
+        f"حمایت: {format_number(stock['support'])}",
+
+        f"مقاومت: {format_number(stock['resistance'])}",
+
+        f"🎯 تارگت اول: {format_number(stock['target1'])}",
+
+        f"🎯 تارگت دوم: {format_number(stock['target2'])}",
+
+        f"🎯 تارگت سوم: {format_number(stock['target3'])}",
+
+        f"🛑 حد ضرر: {format_number(stock['stop'])}",
+
+        f"ظرفیت تا تارگت اول: {format_percent(stock['upside'])}",
+
+        f"کیفیت داده: {stock['quality']}%",
+
+        "دلایل انتخاب: "
+        + (
+            "، ".join(stock["reasons"])
+            if stock["reasons"]
+            else "سیگنال کافی ثبت نشده"
+        ),
+
+        "━━━━━━━━━━━━━━━━━━"
+
+    ]
+
+    return "\n".join(lines)
+
+
+def build_report(
+
+    market_count,
+
+    stock_count,
+
+    analyzed_count,
+
+    failed_count,
+
+    bottom_count,
+
+    trend_count,
+
+    review_count,
+
+    results,
+
+    scan_time
+
+):
+
+    now = datetime.now().strftime(
+        "%Y/%m/%d - %H:%M"
+    )
+
+    lines = [
+
+        "🧠 بورس‌یار | شکارچی هوشمند بازار",
+
+        f"نسخه: {VERSION}",
+
+        f"🕒 زمان بررسی: {now}",
+
+        "━━━━━━━━━━━━━━━━━━",
+
+        f"🔍 نمادهای دریافتی: {market_count}",
+
+        f"📊 سهام انتخابی: {stock_count}",
+
+        f"✅ تحلیل موفق: {analyzed_count}",
+
+        f"⚠️ تحلیل ناموفق: {failed_count}",
+
+        "━━━━━━━━━━━━━━━━━━",
+
+        "🎯 شکارچی کف",
+
+        f"تعداد فرصت‌ها: {bottom_count}",
+
+        "🚀 شکارچی روند",
+
+        f"تعداد فرصت‌ها: {trend_count}",
+
+        f"🔎 نیازمند بررسی: {review_count}",
+
+        "━━━━━━━━━━━━━━━━━━",
+
+        "🏆 ۱۵ نماد برتر بازار",
+
+        "━━━━━━━━━━━━━━━━━━"
+
+    ]
+
+    for index, stock in enumerate(
+        results[:TOP_COUNT],
+        1
+    ):
+
+        lines.append(
+            report_line(stock, index)
         )
 
-        high = get_value(
-            item,
-            ["priceMax", "pMax"]
-        )
+    high_score = len([
 
-        low = get_value(
-            item,
-            ["priceMin", "pMin"]
-        )
+        x for x in results
 
-        volume = get_value(
-            item,
-            ["zTotTran", "qTotTran5J", "tvol"]
-        )
+        if x["score"] >= 80
 
-        if close <= 0 or high <= 0 or low <= 0:
-            continue
+    ])
 
-        closes.append(close)
+    lines.extend([
 
-        highs.append(high)
+        f"⭐ امتیاز بالای ۸۰: {high_score}",
 
-        lows.append(low)
+        f"⏱ زمان اسکن: {scan_time:.1f} ثانیه",
 
-        volumes.append(volume)
+        "━━━━━━━━━━━━━━━━━━",
 
-    if len(closes) < MIN_HISTORY:
-        return None
+        "📌 راهنمای وضعیت:",
 
-    # افزودن قیمت زنده در صورت نبود رکورد امروز
+        "شروع روند = احتمال آغاز حرکت اصلی",
 
-    today = int(
-        datetime.now(
-            ZoneInfo("Asia/Tehran")
-        ).strftime("%Y%m%d")
-    )
+        "ادامه روند = روند صعودی تأییدشده",
 
-    last_date = int(
-        history[-1].get("dEven", 0)
-    )
+        "نیازمند بررسی = سیگنال‌ها هنوز کافی نیستند",
 
-    if last_date == today:
+        "نامشخص = داده معتبر در دسترس نیست",
 
-        closes[-1] = current_price
+        "━━━━━━━━━━━━━━━━━━",
 
-        highs[-1] = max(
-            highs[-1],
-            current_price
-        )
+        "⚠️ این گزارش غربالگری هوشمند است؛ "
 
-        lows[-1] = min(
-            lows[-1],
-            current_price
-        )
+        "پیش از معامله، وضعیت تابلو و نقدشوندگی بررسی شود.",
 
-        volumes[-1] = max(
-            volumes[-1],
-            stock["volume"]
-        )
+        "بورس‌یار | تحلیل داده‌محور بازار سرمایه"
 
-    else:
+    ])
 
-        closes.append(current_price)
+    return "\n".join(lines)
 
-        highs.append(current_price)
 
-        lows.append(current_price)
-
-        volumes.append(stock["volume"])
-
-    money = analyze_money(
-        fetch_money(ins_code),
-        current_price
-    )
-
-    momentum = analyze_momentum(closes)
-
-    st = calculate_supertrend(
-        highs,
-        lows,
-        closes
-    )
-
-    if not st:
-        return None
-
-    supertrend = {
-
-        "trend": st["trend"],
-
-        "previous": st["previous"],
-
-        "line": st["line"],
-
-        "score": (
-
-            25
-
-            if st["trend"] == 1
-
-            else 0
-
-        )
-
-    }
-
-    structure = analyze_structure(
-        closes,
-        highs,
-        lows,
-        volumes
-    )
-
-    if not structure:
-        return None
-
-    start = start_score(
-        money,
-        momentum,
-        supertrend,
-        structure
-    )
-
-    trend = trend_score(
-        money,
-        momentum,
-        supertrend,
-        structure
-    )
-
-    final = max(start, trend)
-
-    opportunity = classify(
-        start,
-        trend,
-        supertrend,
-        structure
-    )
-
-    targets = calculate_targets(
-        highs,
-        lows,
-        closes,
-        st["line"]
-    )
-
-    growth = (
-
-        percent(
-            targets["target3"],
-            current_price
-        )
-
-        if targets["target3"] > 0
-
-        else 0
-
-    )
-
-    return {
-
-        "symbol": symbol,
-
-        "industry": stock["industry"],
-
-        "price": current_price,
-
-        "score": final,
-
-        "start": start,
-
-        "trend": trend,
-
-        "opportunity": opportunity,
-
-        "money": money,
-
-        "momentum": momentum,
-
-        "supertrend": supertrend,
-
-        "structure": structure,
-
-        "targets": targets,
-
-        "growth": growth
-
-    }
-
-
-# =====================================================
-# MAIN
-# =====================================================
+# =========================================================
+# اجرای اصلی
+# =========================================================
 
 def main():
 
     start_time = time.time()
 
-    now = datetime.now(
-        ZoneInfo("Asia/Tehran")
-    ).strftime("%Y/%m/%d - %H:%M")
+    logging.info(
+        "BOURSEYAR V%s STARTED",
+        VERSION
+    )
 
-    print("BOURSEYAR START:", now)
-
-    # دریافت بازار
-
-    try:
-
-        market = fetch_market()
-
-    except Exception as e:
-
-        send_bale(
-            "❌ خطای دریافت اطلاعات بازار\n"
-            + str(e)
-        )
-
-        raise
+    market = fetch_market()
 
     if not market:
 
-        raise RuntimeError(
-            "MarketWatch is empty"
+        send_bale(
+            "❌ خطا در دریافت اطلاعات بازار TSETMC"
         )
 
-    # فیلتر سهام
+        return
 
-    stocks = filter_stocks(market)
+    market_count = len(market)
 
-    print(
-        "STOCKS SELECTED:",
+    stocks = [
+
+        item for item in market
+
+        if is_stock(item)
+
+    ]
+
+    logging.info(
+        "Market: %s | Stocks: %s",
+        market_count,
         len(stocks)
     )
 
-    if not stocks:
-
-        send_bale(
-            "⚠️ هیچ سهم واجد شرایطی از "
-            "بورس و فرابورس دریافت نشد.\n"
-            "احتمال اختلال API یا تغییر ساختار داده وجود دارد."
-        )
-
-        raise RuntimeError("No stocks found")
-
-    # اسکن موازی
-
     results = []
 
-    errors = 0
+    failed_count = 0
 
-    with concurrent.futures.ThreadPoolExecutor(
+    with ThreadPoolExecutor(
         max_workers=MAX_WORKERS
     ) as executor:
 
-        futures = [
+        futures = {
 
             executor.submit(
-                analyze_symbol,
-                stock
-            )
+                analyze_stock,
+                item
+            ): item
 
-            for stock in stocks
+            for item in stocks
 
-        ]
+        }
 
-        for future in concurrent.futures.as_completed(futures):
+        for future in as_completed(futures):
 
             try:
 
                 result = future.result()
 
-                if result:
+                if result is not None:
 
                     results.append(result)
 
                 else:
 
-                    errors += 1
+                    failed_count += 1
 
-            except Exception as e:
+            except Exception:
 
-                errors += 1
+                failed_count += 1
 
-                print(
-                    "ANALYSIS ERROR:",
-                    str(e)
-                )
-
-    # رتبه بندی
-
+    # مرتب‌سازی بر اساس امتیاز مسیر انتخاب‌شده
     results.sort(
-        key=lambda x: x["score"],
+
+        key=lambda x: (
+
+            x["score"],
+
+            x["quality"],
+
+            x["general_score"] or 0
+
+        ),
+
         reverse=True
-    )
-
-    # گروه بندی
-
-    early = [
-
-        x for x in results
-
-        if x["opportunity"] == "شروع روند صعودی"
-
-    ]
-
-    continuation = [
-
-        x for x in results
-
-        if x["opportunity"] == "ادامه روند صعودی"
-
-    ]
-
-    watching = [
-
-        x for x in results
-
-        if x["opportunity"] in [
-
-            "روند صعودی در حال بررسی",
-
-            "آماده تغییر روند - تأیید نشده",
-
-            "نامشخص / بررسی"
-
-        ]
-
-    ]
-
-    strong = [
-
-        x for x in results
-
-        if x["score"] >= STRONG_SCORE
-
-    ]
-
-    elapsed = round(
-        time.time()-start_time,
-        1
-    )
-
-    # گزارش اصلی
-
-    msg = (
-
-        "🧠 بورس‌یار | شکار هوشمند سهام\n"
-
-        "━━━━━━━━━━━━━━━━━━\n"
-
-        f"🕒 زمان: {now}\n\n"
-
-        f"🔍 نمادهای دریافتی: {len(market)}\n"
-
-        f"📊 سهام انتخابی: {len(stocks)}\n"
-
-        f"✅ تحلیل موفق: {len(results)}\n"
-
-        f"⚠️ تحلیل ناموفق: {errors}\n\n"
-
-        "🎯 نتایج شکار:\n"
-
-        f"🟢 شروع روند: {len(early)}\n"
-
-        f"🚀 ادامه روند: {len(continuation)}\n"
-
-        f"👀 نیازمند بررسی: {len(watching)}\n"
-
-        f"🏆 امتیاز بالای ۸۰: {len(strong)}\n\n"
-
-        "━━━━━━━━━━━━━━━━━━\n"
 
     )
 
-    # انتخاب ۱۵ فرصت برتر
-
-    selected = [
+    bottom_count = len([
 
         x for x in results
 
-        if x["score"] >= MIN_SCORE
+        if x["category"] == "شروع روند"
 
-    ][:15]
+    ])
 
-    if selected:
+    trend_count = len([
 
-        msg += "🏆 رتبه بندی فرصت ها:\n\n"
+        x for x in results
 
-        for rank, item in enumerate(selected, 1):
+        if x["category"] == "ادامه روند"
 
-            money = item["money"]
+    ])
 
-            structure = item["structure"]
+    review_count = len([
 
-            targets = item["targets"]
+        x for x in results
 
-            icon = (
+        if x["category"] == "نیازمند بررسی"
 
-                "🚀"
+    ])
 
-                if item["score"] >= 80
+    scan_time = time.time() - start_time
 
-                else "🟢"
+    report = build_report(
 
-                if item["score"] >= 65
+        market_count,
 
-                else "👀"
+        len(stocks),
 
-            )
+        len(results),
 
-            msg += (
+        failed_count,
 
-                f"{icon} رتبه {rank}: {item['symbol']}\n"
+        bottom_count,
 
-                f"🏭 گروه صنعت: {item['industry']}\n"
+        trend_count,
 
-                f"⭐ امتیاز: {item['score']}/99\n"
+        review_count,
 
-                f"🎯 نوع فرصت: {item['opportunity']}\n"
+        results,
 
-                f"💵 قیمت: {item['price']:,.0f}\n\n"
-
-                f"💰 امتیاز شروع: {item['start']}\n"
-
-                f"📈 امتیاز ادامه: {item['trend']}\n"
-
-                f"💸 وضعیت پول: {money['status']}\n"
-
-                f"💵 خالص پول حقیقی: "
-
-                f"{money['net_money']/1e10:,.2f} میلیارد تومان\n"
-
-                f"⚖️ قدرت خریدار: {money['power']:.2f}\n"
-
-                f"📊 RSI: {item['momentum']['rsi']:.1f}\n"
-
-                f"🔥 سوپرترند: "
-
-                f"{'صعودی' if item['supertrend']['trend']==1 else 'نزولی'}\n"
-
-                f"📊 نسبت حجم: {structure['volume_ratio']:.2f}\n"
-
-                f"📍 فاصله تا سقف ۲۰ روزه: "
-
-                f"{structure['distance']:.2f}%\n\n"
-
-                "🎯 اهداف قیمتی:\n"
-
-                f"هدف اول: {targets['target1']:,.0f}\n"
-
-                f"هدف دوم: {targets['target2']:,.0f}\n"
-
-                f"هدف سوم: {targets['target3']:,.0f}\n"
-
-                f"🛑 حد ضرر: {targets['stop']:,.0f}\n"
-
-                f"📈 ظرفیت تا هدف سوم: {item['growth']:.2f}%\n"
-
-            )
-
-            if not money["valid"]:
-
-                msg += (
-
-                    "⚠️ اطلاعات پول حقیقی معتبر نیست؛ "
-
-                    "امتیاز پول قابل اتکا نیست.\n"
-
-                )
-
-            if not any(targets.values()):
-
-                msg += (
-
-                    "⚠️ اهداف قیمتی معتبر "
-
-                    "به دست نیامدند.\n"
-
-                )
-
-            msg += (
-                "━━━━━━━━━━━━━━━━━━\n"
-            )
-
-    else:
-
-        msg += (
-
-            "🔍 هیچ فرصت واجد شرایطی "
-
-            "در این اسکن پیدا نشد.\n"
-
-        )
-
-    # پایان گزارش
-
-    msg += (
-
-        "\n📌 موتورهای تحلیلی:\n"
-
-        "💰 ورود و خروج پول حقیقی\n"
-
-        "⚡ مومنتوم و MACD\n"
-
-        "📊 RSI\n"
-
-        "🔥 سوپرترند\n"
-
-        "🎯 شکار سهام جامانده\n"
-
-        "🚀 شکار ادامه روند\n"
-
-        "📐 تارگت فیبوناچی و مقاومت\n"
-
-        "━━━━━━━━━━━━━━━━━━\n"
-
-        f"⏱ زمان اسکن: {elapsed} ثانیه\n"
-
-        "🧠 BourseYar Smart Hunter"
+        scan_time
 
     )
 
-    print("SCAN FINISHED")
+    send_bale(report)
 
-    if not send_bale(msg):
+    logging.info(
+        "SCAN FINISHED IN %.1f SECONDS",
+        scan_time
+    )
 
-        raise RuntimeError(
-            "BALE SEND FAILED"
-        )
-
-
-# =====================================================
-# RUN
-# =====================================================
 
 if __name__ == "__main__":
 
