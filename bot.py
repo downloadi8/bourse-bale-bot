@@ -5,14 +5,14 @@ import requests
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-# ==========================================
-# تنظیمات خروجی
-# ==========================================
-
 try:
     sys.stdout.reconfigure(encoding="utf-8")
 except Exception:
     pass
+
+# ==========================================
+# تنظیمات بله
+# ==========================================
 
 BALE_TOKEN = os.getenv("BALE_TOKEN")
 BALE_CHAT_ID = os.getenv("BALE_CHAT_ID")
@@ -64,23 +64,42 @@ SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
 
 # ==========================================
+# کلمات مربوط به اوراق بدهی
+# ==========================================
+
+DEBT_KEYWORDS = [
+    "اخزا",
+    "اراد",
+    "مرابحه",
+    "مشارکت",
+    "اسناد خزانه",
+    "اوراق خزانه",
+    "صکوک",
+    "اجاره",
+    "منفعت",
+    "گام",
+    "سپرده خاص",
+    "گواهی سپرده",
+    "اوراق بدهی"
+]
+
+# ==========================================
 # تبدیل عدد
 # ==========================================
 
 def to_number(value):
+
     try:
+
         if value is None or value is False:
             return 0.0
 
         return float(value)
 
     except (ValueError, TypeError):
+
         return 0.0
 
-
-# ==========================================
-# دریافت مقدار از چند نام احتمالی فیلد
-# ==========================================
 
 def get_field(data, *keys):
 
@@ -89,12 +108,52 @@ def get_field(data, *keys):
         value = data.get(key)
 
         if value is not None:
+
             number = to_number(value)
 
             if number != 0:
                 return number
 
     return 0.0
+
+
+# ==========================================
+# تشخیص سهام و صندوق
+# ==========================================
+
+def is_stock_or_fund(item):
+
+    symbol = str(item.get("lva") or "").strip()
+
+    name = str(item.get("lvc") or "").strip()
+
+    instrument_type = str(
+        item.get("yVal") or ""
+    ).strip()
+
+    text = (symbol + " " + name).replace("ي", "ی").replace("ك", "ک")
+
+    # حذف اوراق بدهی
+
+    for word in DEBT_KEYWORDS:
+
+        if word in text:
+            return False
+
+    # سهام عادی: کد نوع ابزار 300
+
+    if instrument_type == "300":
+        return True
+
+    # صندوق‌های سرمایه‌گذاری
+
+    if "صندوق" in text:
+        return True
+
+    # در صورت نبود اطلاعات نوع ابزار،
+    # فقط نمادهای دارای مشخصات معتبر بررسی شوند.
+
+    return False
 
 
 # ==========================================
@@ -143,7 +202,7 @@ def calculate_rsi(prices, period=14):
 
 
 # ==========================================
-# دریافت دیده بان بازار
+# دریافت دیده‌بان بازار
 # ==========================================
 
 def get_market_watch():
@@ -165,7 +224,7 @@ def get_market_watch():
             return []
 
         print(
-            f"تعداد رکوردهای بازار: {len(market)}"
+            f"تعداد کل رکوردهای بازار: {len(market)}"
         )
 
         return market
@@ -218,7 +277,7 @@ def get_history(ins_code):
 
 
 # ==========================================
-# دریافت اطلاعات حقیقی و حقوقی
+# اطلاعات حقیقی و حقوقی
 # ==========================================
 
 def get_client_type(ins_code):
@@ -239,7 +298,6 @@ def get_client_type(ins_code):
         if not client_data:
             return None
 
-        # آخرین رکورد موجود
         item = client_data[0]
 
         return {
@@ -278,14 +336,23 @@ def get_client_type(ins_code):
 
 
 # ==========================================
-# بررسی اولیه نمادها
+# انتخاب سهام و صندوق‌ها
 # ==========================================
 
 def prepare_candidates(market):
 
     candidates = []
 
+    excluded = 0
+
     for item in market:
+
+        # فقط سهام و صندوق
+
+        if not is_stock_or_fund(item):
+
+            excluded += 1
+            continue
 
         symbol = str(
             item.get("lva") or ""
@@ -334,6 +401,14 @@ def prepare_candidates(market):
         reverse=True
     )
 
+    print(
+        f"تعداد اوراق و ابزارهای غیرمجاز حذف‌شده: {excluded}"
+    )
+
+    print(
+        f"تعداد سهام و صندوق‌های واجد شرایط: {len(candidates)}"
+    )
+
     return candidates[:MAX_CANDIDATES]
 
 
@@ -347,11 +422,8 @@ def analyze_history(history, current_price):
         return None
 
     closes = []
-
     highs = []
-
     lows = []
-
     volumes = []
 
     for item in history:
@@ -388,31 +460,18 @@ def analyze_history(history, current_price):
             continue
 
         closes.append(close)
-
         highs.append(high if high > 0 else close)
-
         lows.append(low if low > 0 else close)
-
         volumes.append(volume)
 
     if len(closes) < MIN_HISTORY:
         return None
 
-    # تاریخچه مرتب شده از قدیمی به جدید است
-
     today_price = current_price
 
-    # کف و سقف 60 روزه
-
     low60 = min(lows[-60:])
-
     high60 = max(highs[-60:])
-
-    # کف و سقف 30 روزه
-
     low30 = min(lows[-30:])
-
-    # فاصله از کف و سقف
 
     distance_low60 = (
         (today_price - low60) / low60
@@ -425,8 +484,6 @@ def analyze_history(history, current_price):
     distance_high60 = (
         (high60 - today_price) / high60
     ) * 100 if high60 > 0 else 0
-
-    # میانگین حجم 20 روزه بدون روز جاری
 
     previous_volumes = volumes[-21:-1]
 
@@ -442,59 +499,38 @@ def analyze_history(history, current_price):
         if avg_volume20 > 0 else 0
     )
 
-    # میانگین قیمت
+    ma20 = sum(closes[-20:]) / 20
+    ma50 = sum(closes[-50:]) / 50
 
-    ma20 = (
-        sum(closes[-20:]) / 20
-    )
+    rsi_today = calculate_rsi(closes[-30:])
 
-    ma50 = (
-        sum(closes[-50:]) / 50
-    )
-
-    # RSI
-
-    rsi_today = calculate_rsi(
-        closes[-30:]
-    )
-
-    rsi_yesterday = calculate_rsi(
-        closes[-31:-1]
-    )
+    rsi_yesterday = calculate_rsi(closes[-31:-1])
 
     return {
 
         "low30": low30,
-
         "low60": low60,
-
         "high60": high60,
 
         "distance_low30": distance_low30,
-
         "distance_low60": distance_low60,
-
         "distance_high60": distance_high60,
 
         "avg_volume20": avg_volume20,
-
         "today_volume": today_volume,
-
         "volume_ratio": volume_ratio,
 
         "ma20": ma20,
-
         "ma50": ma50,
 
         "rsi": rsi_today,
-
         "rsi_previous": rsi_yesterday
 
     }
 
 
 # ==========================================
-# تحلیل پول حقیقی و قدرت خریدار
+# تحلیل پول حقیقی
 # ==========================================
 
 def analyze_smart_money(client, price):
@@ -503,55 +539,43 @@ def analyze_smart_money(client, price):
         return None
 
     buy_volume = client["buy_i_vol"]
-
     sell_volume = client["sell_i_vol"]
 
     buy_count = client["buy_i_count"]
-
     sell_count = client["sell_i_count"]
 
     buy_value = buy_volume * price
-
     sell_value = sell_volume * price
 
     net_money = buy_value - sell_value
-
-    # قدرت خریدار حقیقی به فروشنده حقیقی
 
     buyer_power = 0
 
     if buy_count > 0 and sell_count > 0:
 
         avg_buy = buy_volume / buy_count
-
         avg_sell = sell_volume / sell_count
 
         if avg_sell > 0:
-
             buyer_power = avg_buy / avg_sell
 
     return {
 
         "buy_value": buy_value,
-
         "sell_value": sell_value,
-
         "net_money": net_money,
-
         "buyer_power": buyer_power
 
     }
 
 
 # ==========================================
-# امتیازدهی بورس یار
+# امتیازدهی بورس‌یار
 # ==========================================
 
 def calculate_score(history_data, smart_money):
 
     score = 0
-
-    # 1. نزدیکی به کف قیمتی: 20 امتیاز
 
     distance = history_data["distance_low60"]
 
@@ -564,8 +588,6 @@ def calculate_score(history_data, smart_money):
     elif distance <= 25:
         score += 8
 
-    # 2. ورود پول حقیقی: 20 امتیاز
-
     if smart_money:
 
         if smart_money["net_money"] > 0:
@@ -576,8 +598,6 @@ def calculate_score(history_data, smart_money):
 
         elif smart_money["buyer_power"] >= 1.3:
             score += 6
-
-    # 3. قدرت خریدار: 15 امتیاز
 
     if smart_money:
 
@@ -592,8 +612,6 @@ def calculate_score(history_data, smart_money):
         elif power >= 1.2:
             score += 5
 
-    # 4. حجم غیرعادی: 15 امتیاز
-
     ratio = history_data["volume_ratio"]
 
     if ratio >= 2:
@@ -605,8 +623,6 @@ def calculate_score(history_data, smart_money):
     elif ratio >= 1.2:
         score += 8
 
-    # 5. وضعیت تکنیکال: 15 امتیاز
-
     if history_data["rsi"] > history_data["rsi_previous"]:
         score += 5
 
@@ -615,13 +631,6 @@ def calculate_score(history_data, smart_money):
 
     if history_data["ma20"] > history_data["ma50"]:
         score += 5
-
-    # 6. نقدشوندگی: 10 امتیاز
-
-    # این بخش در مرحله انتخاب نامزدها
-    # بر اساس ارزش معاملات کنترل شده است.
-
-    # 7. فاصله از سقف و جلوگیری از تعقیب قیمت
 
     if history_data["distance_high60"] >= 15:
         score += 10
@@ -657,10 +666,10 @@ def analyze_symbol(candidate):
     if not history_data:
         return None
 
-    smart_data = get_client_type(ins_code)
+    client = get_client_type(ins_code)
 
     smart_money = analyze_smart_money(
-        smart_data,
+        client,
         price
     )
 
@@ -669,17 +678,11 @@ def analyze_symbol(candidate):
         smart_money
     )
 
-    # حذف نمادهایی که از کف فاصله زیادی گرفته‌اند
-
     if history_data["distance_low60"] > 30:
         return None
 
-    # حذف نمادهایی که نزدیک سقف 60 روزه هستند
-
     if history_data["distance_high60"] < 8:
         return None
-
-    # حداقل امتیاز
 
     if score < 45:
         return None
@@ -687,21 +690,15 @@ def analyze_symbol(candidate):
     return {
 
         "symbol": symbol,
-
         "name": candidate["name"],
-
         "price": price,
-
         "value": candidate["value"],
-
         "score": score,
 
         "rsi": history_data["rsi"],
 
         "distance_low30": history_data["distance_low30"],
-
         "distance_low60": history_data["distance_low60"],
-
         "distance_high60": history_data["distance_high60"],
 
         "volume_ratio": history_data["volume_ratio"],
@@ -716,17 +713,13 @@ def analyze_symbol(candidate):
             if smart_money else 0
         ),
 
-        "ma20": history_data["ma20"],
-
-        "ma50": history_data["ma50"],
-
         "smart_money_available": smart_money is not None
 
     }
 
 
 # ==========================================
-# دسته بندی وضعیت نماد
+# وضعیت نماد
 # ==========================================
 
 def get_status(stock):
@@ -740,20 +733,19 @@ def get_status(stock):
         return "🟢 فرصت قوی"
 
     if stock["score"] >= 60:
-
         return "🟡 زیر نظر"
 
     return "⚪ نیازمند بررسی"
 
 
 # ==========================================
-# ساخت گزارش بله
+# ساخت گزارش
 # ==========================================
 
 def create_message(results, scanned, now):
 
     msg = (
-        "🧠 بورس‌یار | سامانه هوشمند شکار سهام جامانده\n"
+        "🧠 بورس‌یار 8217 | شکار سهام و صندوق‌ها\n"
         f"🕒 زمان بررسی: {now}\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🔍 تعداد نمادهای بررسی‌شده: {scanned}\n"
@@ -764,8 +756,8 @@ def create_message(results, scanned, now):
     if not results:
 
         msg += (
-            "\n⚠️ در این مرحله نمادی با شرایط امتیازدهی "
-            "بورس‌یار شناسایی نشد.\n"
+            "\n⚠️ فرصت مناسبی در سهام و صندوق‌ها "
+            "شناسایی نشد.\n"
         )
 
         return msg
@@ -775,7 +767,7 @@ def create_message(results, scanned, now):
         reverse=True
     )
 
-    msg += "\n🏆 فرصت‌های برتر بازار:\n"
+    msg += "\n🏆 فرصت‌های برتر:\n"
 
     for index, stock in enumerate(
         results[:TOP_RESULTS],
@@ -803,44 +795,40 @@ def create_message(results, scanned, now):
 
         msg += (
             f"\n\n{index}. 🔹 {stock['symbol']}\n"
-            f"🏢 نام شرکت: {stock['name']}\n"
+            f"🏢 {stock['name']}\n"
             f"💰 قیمت: {stock['price']:,.0f}\n"
-            f"⭐ امتیاز بورس‌یار: {stock['score']}/100\n"
+            f"⭐ امتیاز: {stock['score']}/100\n"
             f"📍 فاصله از کف ۳۰ روزه: "
             f"{stock['distance_low30']:.1f}%\n"
             f"📍 فاصله از کف ۶۰ روزه: "
             f"{stock['distance_low60']:.1f}%\n"
             f"📉 فاصله از سقف ۶۰ روزه: "
             f"{stock['distance_high60']:.1f}%\n"
-            f"📦 نسبت حجم به میانگین: "
+            f"📦 نسبت حجم: "
             f"{stock['volume_ratio']:.2f}x\n"
             f"📊 RSI: {stock['rsi']:.1f}\n"
             f"🧠 قدرت خریدار: {power_text}\n"
-            f"💵 وضعیت پول حقیقی: {money_text}\n"
+            f"💵 پول حقیقی: {money_text}\n"
             f"🚦 وضعیت: {status}\n"
             "━━━━━━━━━━━━━━━━━━"
         )
 
     msg += (
         "\n\n⚠️ مبالغ پول حقیقی به ریال هستند.\n"
-        "⚠️ امتیازها ابزار غربالگری هستند، نه سیگنال قطعی خرید.\n"
-        "⚠️ اطلاعات ناقص حقیقی و حقوقی به‌عنوان داده معتبر "
-        "در نظر گرفته نمی‌شود."
+        "⚠️ این گزارش ابزار غربالگری است، نه سیگنال قطعی خرید."
     )
 
     return msg
 
 
 # ==========================================
-# ارسال پیام به بله
+# ارسال به بله
 # ==========================================
 
 def send_to_bale(message):
 
     if not BALE_TOKEN or not BALE_CHAT_ID:
-
-        print("تنظیمات ربات بله موجود نیست.")
-
+        print("تنظیمات بله موجود نیست.")
         return False
 
     chunks = [
@@ -863,10 +851,6 @@ def send_to_bale(message):
                 timeout=30
             )
 
-            print(
-                f"پاسخ بله: {response.status_code}"
-            )
-
             response.raise_for_status()
 
             result = response.json()
@@ -886,7 +870,7 @@ def send_to_bale(message):
 
 
 # ==========================================
-# اجرای اصلی بورس‌یار
+# اجرای اصلی
 # ==========================================
 
 def main():
@@ -898,34 +882,26 @@ def main():
     ).strftime("%Y/%m/%d - %H:%M")
 
     print("=" * 50)
-
-    print("شروع اسکن هوشمند بورس‌یار 8217")
-
+    print("شروع اسکن سهام و صندوق‌های بورس‌یار 8217")
     print("=" * 50)
-
-    # دریافت بازار
 
     market = get_market_watch()
 
     if not market:
-
         print("اطلاعات بازار دریافت نشد.")
-
         return
-
-    # انتخاب نامزدهای اولیه
 
     candidates = prepare_candidates(market)
 
+    candidates = candidates[:MAX_CANDIDATES]
+
     print(
-        f"تعداد نامزدهای اولیه: {len(candidates)}"
+        f"شروع بررسی {len(candidates)} نماد سهام و صندوق..."
     )
 
     results = []
 
     scanned = 0
-
-    # بررسی نمادها
 
     for index, candidate in enumerate(
         candidates,
@@ -934,16 +910,13 @@ def main():
 
         if time.time() - start_time > MAX_SCAN_SECONDS:
 
-            print(
-                "زمان اسکن به پایان رسید."
-            )
-
+            print("زمان اسکن به پایان رسید.")
             break
 
         symbol = candidate["symbol"]
 
         print(
-            f"[{index}/{len(candidates)}] بررسی {symbol}"
+            f"[{index}/{len(candidates)}] {symbol}"
         )
 
         try:
@@ -957,7 +930,7 @@ def main():
                 results.append(stock)
 
                 print(
-                    f"✅ {symbol} | امتیاز: {stock['score']}"
+                    f"✅ {symbol} | امتیاز {stock['score']}"
                 )
 
             time.sleep(0.08)
@@ -968,10 +941,6 @@ def main():
                 f"خطا در تحلیل {symbol}: {error}"
             )
 
-            continue
-
-    # مرتب سازی نتایج
-
     results.sort(
         key=lambda x: x["score"],
         reverse=True
@@ -980,16 +949,14 @@ def main():
     print("=" * 50)
 
     print(
-        f"تعداد نمادهای بررسی شده: {scanned}"
+        f"تعداد بررسی‌شده: {scanned}"
     )
 
     print(
-        f"تعداد فرصت های شناسایی شده: {len(results)}"
+        f"تعداد فرصت‌ها: {len(results)}"
     )
 
     print("=" * 50)
-
-    # ساخت و ارسال گزارش
 
     message = create_message(
         results,
@@ -997,19 +964,13 @@ def main():
         now
     )
 
-    sent = send_to_bale(message)
+    if send_to_bale(message):
 
-    if sent:
-
-        print(
-            "گزارش بورس‌یار با موفقیت ارسال شد."
-        )
+        print("گزارش با موفقیت به بله ارسال شد.")
 
     else:
 
-        print(
-            "ارسال گزارش با خطا مواجه شد."
-        )
+        print("ارسال گزارش ناموفق بود.")
 
     print(
         f"مدت زمان اجرا: "
@@ -1018,5 +979,4 @@ def main():
 
 
 if __name__ == "__main__":
-
     main()
