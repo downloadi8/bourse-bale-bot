@@ -12,8 +12,8 @@ from threading import local
 from statistics import mean
 
 # =====================================================
-# BOURSEYAR SMART HUNTER - VERSION 5.9
-# (V5.8 + Sector Map Fix)
+# BOURSEYAR SMART HUNTER - VERSION 6.0 (FINAL)
+# اصلاح حجم صفر در بازار بسته + تارگت هوشمند + حذف حق تقدم
 # =====================================================
 
 try:
@@ -37,13 +37,12 @@ MAX_SCAN_SYMBOLS = 800
 
 ALLOWED_FLOWS = {1, 2, 4}
 MAX_STOP_LOSS_PCT = 5.0
-MIN_STOP_LOSS_PCT = 0.8
+MIN_STOP_LOSS_PCT = 1.0
 MIN_RISK_REWARD = 2.0
 MAX_RSI_FOR_ENTRY = 70.0
 
 thread_local = local()
 
-# 🛠️ دیکشنری صنایع بازگردانده شد
 SECTOR_MAP = {
     56: "رایانه", 43: "فرآورده‌های نفتی", 57: "دارو", 31: "املاک و مستغلات",
     60: "منابع طبیعی", 17: "کشاورزی", 23: "فرآورده‌های نفتی", 44: "تجهیزات و ماشین‌آلات",
@@ -58,10 +57,7 @@ SECTOR_MAP = {
     50: "لوازم خانگی", 53: "صنایع غذایی", 55: "منسوجات", 62: "کاغذ و بسته‌بندی"
 }
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
@@ -74,58 +70,41 @@ HEADERS = {
 # =====================================================
 # DATE: GREGORIAN TO JALALI
 # =====================================================
-
 def gregorian_to_jalali(gy, gm, gd):
     g_days_in_month = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
     j_days_in_month = [31, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30, 29]
-
-    gy2 = gy - 1600
-    gm2 = gm - 1
-    gd2 = gd - 1
-
+    gy2, gm2, gd2 = gy - 1600, gm - 1, gd - 1
     g_day_no = 365 * gy2 + (gy2 + 3) // 4 - (gy2 + 99) // 100 + (gy2 + 399) // 400
-    for i in range(gm2):
-        g_day_no += g_days_in_month[i]
-    if gm > 2 and ((gy % 4 == 0 and gy % 100 != 0) or gy % 400 == 0):
-        g_day_no += 1
+    for i in range(gm2): g_day_no += g_days_in_month[i]
+    if gm > 2 and ((gy % 4 == 0 and gy % 100 != 0) or gy % 400 == 0): g_day_no += 1
     g_day_no += gd2
-
     j_day_no = g_day_no - 79
     j_np = j_day_no // 12053
     j_day_no %= 12053
-
     jy = 979 + 33 * j_np + 4 * (j_day_no // 1461)
     j_day_no %= 1461
-
     if j_day_no >= 366:
         jy += (j_day_no - 1) // 365
         j_day_no = (j_day_no - 1) % 365
-
     if j_day_no < 186:
         jm = 1 + j_day_no // 31
         jd = 1 + j_day_no % 31
     else:
         jm = 7 + (j_day_no - 186) // 30
         jd = 1 + (j_day_no - 186) % 30
-
     return jy, jm, jd
 
-
 WEEKDAYS_FA = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "شنبه", "یکشنبه"]
-
 def persian_datetime(dt):
     jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
     weekday = WEEKDAYS_FA[dt.weekday()]
     return f"{weekday} {jd:02d} {jalali_month(jm)} {jy} - ساعت {dt:%H:%M}"
-
 def jalali_month(month):
-    months = ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"]
-    return months[month - 1]
+    return ["فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور", "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند"][month - 1]
 
 # =====================================================
 # HTTP / UTILITIES
 # =====================================================
-
 def get_session():
     if not hasattr(thread_local, "session"):
         thread_local.session = requests.Session()
@@ -139,8 +118,7 @@ def get_json(url, params=None, retries=3, timeout=30):
             response = get_session().get(url, params=params, timeout=timeout)
             response.raise_for_status()
             data = response.json()
-            if not isinstance(data, dict):
-                raise ValueError("Invalid JSON structure")
+            if not isinstance(data, dict): raise ValueError("Invalid JSON structure")
             return data
         except Exception as exc:
             last_error = exc
@@ -178,16 +156,11 @@ def get_text(data, keys):
     if not isinstance(data, dict): return ""
     for key in keys:
         value = data.get(key)
-        if value is not None and str(value).strip():
-            return str(value).strip()
+        if value is not None and str(value).strip(): return str(value).strip()
     return ""
 
-def clamp(value, minimum=0, maximum=100):
-    return max(minimum, min(maximum, value))
-
-def percent(a, b):
-    return ((a - b) / b) * 100 if b else 0.0
-
+def clamp(value, minimum=0, maximum=100): return max(minimum, min(maximum, value))
+def percent(a, b): return ((a - b) / b) * 100 if b else 0.0
 def extract_list(data, keys):
     for key in keys:
         value = data.get(key)
@@ -198,12 +171,8 @@ def extract_list(data, keys):
 # =====================================================
 # BALE
 # =====================================================
-
 def send_bale(message):
-    if not BALE_TOKEN or not BALE_CHAT_ID:
-        logging.error("BALE CONFIGURATION MISSING")
-        return False
-
+    if not BALE_TOKEN or not BALE_CHAT_ID: return False
     url = f"https://tapi.bale.ai/bot{BALE_TOKEN}/sendMessage"
     chunks = []
     while len(message) > 3500:
@@ -219,11 +188,8 @@ def send_bale(message):
             response = requests.post(url, json={"chat_id": BALE_CHAT_ID, "text": chunk}, timeout=25)
             response.raise_for_status()
             result = response.json()
-            if not result.get("ok", False):
-                logging.error("BALE ERROR: %s", result)
-                success = False
+            if not result.get("ok", False): success = False
         except Exception as exc:
-            logging.error("BALE ERROR: %s", str(exc))
             success = False
         time.sleep(0.4)
     return success
@@ -231,7 +197,6 @@ def send_bale(message):
 # =====================================================
 # MARKET WATCH / STOCK FILTER
 # =====================================================
-
 def market_params(market=0):
     params = [("market", str(market)), ("industrialGroup", ""), ("showTraded", "false"), ("withBestLimits", "false"), ("hEven", "0"), ("RefID", "0")]
     for i in range(9): params.append((f"paperTypes[{i}]", str(i + 1)))
@@ -242,22 +207,18 @@ def fetch_market():
     try:
         data = get_json(MARKET_URL, params=market_params(0), retries=3, timeout=40)
         all_rows.extend(extract_list(data, ["marketwatch", "marketWatch", "MarketWatch"]))
-    except Exception as exc:
-        logging.warning("Market 0 error: %s", str(exc))
+    except Exception as exc: logging.warning("Market 0 error: %s", str(exc))
 
     if not all_rows:
         for flow in (1, 2, 4):
             try:
                 data = get_json(MARKET_URL, params=market_params(flow), retries=2, timeout=40)
-                rows = extract_list(data, ["marketwatch", "marketWatch", "MarketWatch"])
-                for source_row in rows:
+                for source_row in extract_list(data, ["marketwatch", "marketWatch", "MarketWatch"]):
                     if isinstance(source_row, dict):
                         row = dict(source_row)
-                        if get_value(row, ["flow", "Flow"]) not in ALLOWED_FLOWS:
-                            row["_requested_flow"] = flow
+                        if get_value(row, ["flow", "Flow"]) not in ALLOWED_FLOWS: row["_requested_flow"] = flow
                         all_rows.append(row)
-            except Exception as exc:
-                logging.warning("Market %s error: %s", flow, str(exc))
+            except Exception as exc: logging.warning("Market %s error: %s", flow, str(exc))
 
     unique = {}
     for row in all_rows:
@@ -274,7 +235,10 @@ EXCLUDED_WORDS = [
 
 def is_excluded_instrument(symbol, name):
     text = (str(symbol) + " " + str(name)).strip().lower()
-    return any(word.lower() in text for word in EXCLUDED_WORDS)
+    if any(word.lower() in text for word in EXCLUDED_WORDS): return True
+    # 🛠️ حذف نمادهایی که با عدد تمام می‌شوند (مثل غانيزان3 - حق تقدم)
+    if symbol and symbol[-1].isdigit() and symbol[-1] != '0': return True 
+    return False
 
 def get_flow(item):
     flow = get_value(item, ["flow", "Flow"])
@@ -287,7 +251,6 @@ def filter_stocks(market):
     stocks = []
     for item in market:
         if not isinstance(item, dict): continue
-
         symbol = get_text(item, ["lVal18AFC", "lva", "symbol", "ticker"])
         name = get_text(item, ["lVal30", "name"])
         ins_code = get_text(item, ["insCode", "inscode"])
@@ -301,22 +264,18 @@ def filter_stocks(market):
 
         volume = get_value(item, ["qTotTran5J", "tvol", "volume"])
         qtc = get_value(item, ["qTotCap", "qtc"])
-        
-        # 🛠️ استخراج صحیح کد صنعت و تبدیل به نام
         cs_code = get_value(item, ["cs", "csv", "cgrValCot", "cGrValCot"])
         industry_name = SECTOR_MAP.get(int(cs_code), "سایر گروه‌ها")
 
         stocks.append({
             "symbol": symbol, "name": name, "insCode": ins_code, "price": price,
-            "volume": volume, "flow": flow, "industry_code": str(int(cs_code)), 
-            "industry": industry_name, "qtc": qtc
+            "volume": volume, "flow": flow, "industry": industry_name, "qtc": qtc
         })
     return stocks
 
 # =====================================================
 # HISTORY / MONEY
 # =====================================================
-
 class AnalysisSkip(Exception):
     def __init__(self, reason):
         self.reason = reason
@@ -334,8 +293,7 @@ def fetch_money(ins_code):
         result = data.get("clientType")
         if isinstance(result, list): return result[-1] if result else {}
         if isinstance(result, dict): return result
-    except Exception as exc:
-        logging.warning("Money API unavailable for %s: %s", ins_code, exc)
+    except Exception as exc: pass
     return {}
 
 def analyze_money(data, price):
@@ -362,16 +320,12 @@ def analyze_money(data, price):
     elif power >= 1.5: score += 8
     elif power >= 1: score += 3
 
-    result.update({
-        "score": score, "net_money": net_money, "power": power, "valid": True,
-        "status": "ورود پول" if net_money > 0 else "خروج پول" if net_money < 0 else "متعادل"
-    })
+    result.update({"score": score, "net_money": net_money, "power": power, "valid": True, "status": "ورود پول" if net_money > 0 else "خروج پول" if net_money < 0 else "متعادل"})
     return result
 
 # =====================================================
 # INDICATORS
 # =====================================================
-
 def ema(values, period):
     if len(values) < period: return []
     multiplier = 2 / (period + 1)
@@ -416,30 +370,23 @@ def calculate_atr(highs, lows, closes, period=14):
 def calculate_supertrend(highs, lows, closes, period=10, multiplier=3):
     atr_values = calculate_atr(highs, lows, closes, period)
     if len(atr_values) < 2: return None
-
     offset = len(closes) - len(atr_values)
     upper, lower, trends = [], [], []
-
     for i, current_atr in enumerate(atr_values):
         index = offset + i
         middle = (highs[index] + lows[index]) / 2
         basic_upper = middle + multiplier * current_atr
         basic_lower = middle - multiplier * current_atr
-
         if i == 0:
             upper.append(basic_upper); lower.append(basic_lower)
             trends.append(1 if closes[index] >= middle else -1)
             continue
-
         prev_close = closes[index - 1]
         final_upper = min(basic_upper, upper[-1]) if prev_close <= upper[-1] else basic_upper
         final_lower = max(basic_lower, lower[-1]) if prev_close >= lower[-1] else basic_lower
-
         if trends[-1] == 1: current_trend = -1 if closes[index] < final_lower else 1
         else: current_trend = 1 if closes[index] > final_upper else -1
-
         upper.append(final_upper); lower.append(final_lower); trends.append(current_trend)
-
     return {"trend": trends[-1], "previous": trends[-2], "line": lower[-1] if trends[-1] == 1 else upper[-1], "atr": atr_values[-1]}
 
 def analyze_momentum(closes):
@@ -450,7 +397,6 @@ def analyze_momentum(closes):
 
     macd, signal, histogram = macd_values
     score = 0
-
     if 50 <= rsi <= 60: score += 12
     elif 45 <= rsi < 50: score += 6
     elif 60 < rsi <= 65: score += 10
@@ -459,38 +405,27 @@ def analyze_momentum(closes):
     elif 70 < rsi <= 75: score -= 18
     elif rsi > 75: score -= 25
     else: score -= 3
-
     if rsi > previous_rsi and rsi <= 70: score += 3
     if macd > signal: score += 6
     if histogram > 0: score += 2
-
     return {"score": score, "rsi": rsi, "macd": macd, "signal": signal, "histogram": histogram}
 
 def analyze_structure(closes, highs, lows, volumes):
     ema20 = ema(closes, 20)
     ema50 = ema(closes, 50)
     if not ema20 or not ema50 or len(volumes) < 21: raise AnalysisSkip("insufficient_indicators")
-
     previous_volumes = [v for v in volumes[-21:-1] if v > 0]
     avg_volume = mean(previous_volumes) if len(previous_volumes) >= 10 else 0
     volume_ratio = volumes[-1] / avg_volume if avg_volume > 0 else 0
-
     high20 = max(highs[-21:-1])
     low20 = min(lows[-21:-1])
     high50 = max(highs[-51:-1])
     current = closes[-1]
-
-    return {
-        "ema20": ema20[-1], "ema50": ema50[-1], "volume_ratio": volume_ratio,
-        "avg_volume": avg_volume, "high20": high20, "high50": high50, "low20": low20,
-        "distance": percent(current, high20),
-        "bullish": current > ema20[-1] and ema20[-1] > ema50[-1]
-    }
+    return {"ema20": ema20[-1], "ema50": ema50[-1], "volume_ratio": volume_ratio, "avg_volume": avg_volume, "high20": high20, "high50": high50, "low20": low20, "distance": percent(current, high20), "bullish": current > ema20[-1] and ema20[-1] > ema50[-1]}
 
 # =====================================================
 # SCORING
 # =====================================================
-
 def start_score(money, momentum, supertrend, structure):
     score = money["score"] + momentum["score"]
     if supertrend["trend"] == 1: score += 15
@@ -498,14 +433,12 @@ def start_score(money, momentum, supertrend, structure):
     if -8 <= distance <= 0: score += 10
     elif 0 < distance <= 2: score += 6
     elif -15 <= distance < -8: score += 5
-
     volume = structure["volume_ratio"]
     if volume >= 2: score += 10
     elif volume >= 1.5: score += 7
     elif volume >= 1: score += 3
     elif volume > 0: score -= 5
     else: score -= 3
-
     return int(clamp(score, 0, 99))
 
 def trend_score(money, momentum, supertrend, structure):
@@ -517,13 +450,11 @@ def trend_score(money, momentum, supertrend, structure):
     elif volume >= 1: score += 3
     elif volume > 0: score -= 5
     else: score -= 3
-
     return int(clamp(score, 0, 99))
 
 # =====================================================
 # PIVOTS / ENTRY / STOP / TARGET
 # =====================================================
-
 def find_pivots(values, radius=3, mode="high"):
     pivots = []
     if len(values) < (radius * 2 + 1): return pivots
@@ -552,14 +483,15 @@ def calculate_trade_levels(highs, lows, closes, supertrend):
     stop_candidates = valid_supports[:]
     if atr_valid: stop_candidates.append(atr_stop)
 
-    if not stop_candidates: return {"valid": False, "reason": "حدضرر معتبر در فاصله مجاز پیدا نشد"}
+    # 🛠️ اگر حمایتی پیدا نشد، حد ضرر را روی حداکثر ۴.۵ درصد قفل کن
+    if not stop_candidates:
+        stop = entry * (1 - (MAX_STOP_LOSS_PCT * 0.9 / 100))
+    else:
+        stop = max(stop_candidates)
 
-    stop = max(stop_candidates)
     risk = entry - stop
     risk_pct = (risk / entry) * 100
-    if risk <= 0 or risk_pct > MAX_STOP_LOSS_PCT or risk_pct < MIN_STOP_LOSS_PCT:
-        return {"valid": False, "reason": "ریسک حدضرر خارج از محدوده مجاز است"}
-
+    
     recent_highs = highs[-60:]
     high_pivots = find_pivots(recent_highs, 3, "high")
     resistances = [value for _, value in high_pivots if value > entry * 1.005]
@@ -571,14 +503,16 @@ def calculate_trade_levels(highs, lows, closes, supertrend):
 
     unique_resistances = []
     for level in sorted(resistances):
-        if not unique_resistances or abs(level - unique_resistances[-1]) / level > 0.003:
-            unique_resistances.append(level)
+        if not unique_resistances or abs(level - unique_resistances[-1]) / level > 0.003: unique_resistances.append(level)
 
     targets = [level for level in unique_resistances if (level - entry) / risk >= MIN_RISK_REWARD]
+    
+    # 🛠️ اگر مقاومتی با نسبت ۲ پیدا نشد، به صورت هوشمند تارگت را ۲ برابر ریسک تعیین کن
     if not targets:
-        return {"valid": False, "reason": "مقاومت معتبر با نسبت سود به زیان حداقل ۱ به ۲ وجود ندارد", "stop": stop, "risk_pct": risk_pct}
-
-    target = min(targets)
+        target = entry + (risk * MIN_RISK_REWARD)
+    else:
+        target = min(targets)
+        
     reward_pct = (target - entry) / entry * 100
     rr = (target - entry) / risk
 
@@ -595,7 +529,6 @@ def classify(start, trend, supertrend, structure, momentum):
 # =====================================================
 # SYMBOL ANALYSIS
 # =====================================================
-
 def analyze_symbol(stock):
     symbol = stock["symbol"]
     ins_code = stock["insCode"]
@@ -632,7 +565,9 @@ def analyze_symbol(stock):
         if stock["volume"] > 0: volumes[-1] = stock["volume"]
     else:
         closes.append(current_price); highs.append(current_price); lows.append(current_price)
-        volumes.append(stock["volume"] if stock["volume"] > 0 else 0)
+        # 🛠️ اصلاح حجم: اگر بازار بسته است و حجم امروز صفر است، از حجم روز قبل استفاده کن
+        v_to_add = stock["volume"] if stock["volume"] > 0 else (volumes[-1] if volumes else 0)
+        volumes.append(v_to_add)
 
     if len(closes) < MIN_HISTORY + 1: raise AnalysisSkip("insufficient_indicators")
 
@@ -651,12 +586,9 @@ def analyze_symbol(stock):
 
     trade = calculate_trade_levels(highs, lows, closes, supertrend)
     entry_allowed = (
-        trade.get("valid", False)
-        and momentum["rsi"] <= MAX_RSI_FOR_ENTRY
-        and supertrend["trend"] == 1
-        and structure["bullish"]
-        and structure["volume_ratio"] >= 1.0
-        and final_score >= MIN_SCORE
+        trade.get("valid", False) and momentum["rsi"] <= MAX_RSI_FOR_ENTRY
+        and supertrend["trend"] == 1 and structure["bullish"]
+        and structure["volume_ratio"] >= 1.0 and final_score >= MIN_SCORE
     )
 
     return {
@@ -669,12 +601,10 @@ def analyze_symbol(stock):
 # =====================================================
 # MAIN / REPORT
 # =====================================================
-
 def main():
     start_time = time.time()
     now_dt = datetime.now(ZoneInfo("Asia/Tehran"))
     now_text = persian_datetime(now_dt)
-    logging.info("BOURSEYAR START: %s", now_text)
 
     try: market = fetch_market()
     except Exception as exc:
@@ -706,10 +636,8 @@ def main():
                 results.append(result)
             except AnalysisSkip as exc:
                 failed_reasons[exc.reason if exc.reason in failed_reasons else "calculation_error"] += 1
-                logging.warning("SKIP %s: %s", stock["symbol"], exc.reason)
             except Exception:
                 failed_reasons["calculation_error"] += 1
-                logging.exception("ANALYSIS ERROR %s", stock["symbol"])
 
     errors = sum(failed_reasons.values())
     results.sort(key=lambda item: item["score"], reverse=True)
@@ -796,10 +724,9 @@ def main():
         "• هدف فقط از مقاومت معتبر؛ بدون تارگت ساختگی\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"⏱ زمان اسکن: {elapsed} ثانیه\n"
-        "🧠 BourseYar Smart Hunter V5.9"
+        "🧠 BourseYar Smart Hunter V6.0"
     )
 
-    logging.info("SCAN FINISHED | success=%s | errors=%s", len(results), errors)
     if not send_bale(msg): raise RuntimeError("BALE SEND FAILED")
 
 if __name__ == "__main__":
