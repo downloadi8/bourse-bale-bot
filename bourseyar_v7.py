@@ -341,9 +341,8 @@ def build_universe(rows, stats=None):
             st["not_equity"] += 1
             continue
         price = first_pos(r, ["pDrCotVal", "pClosing", "priceYesterday"])
-        if price <= 0:
+        if price <= 0:                      # بازار بسته: قیمت مارکت‌واچ صفر است؛ قیمت از تاریخچه خوانده می‌شود
             st["no_price"] += 1
-            continue
         last = max(price, num(r.get("pClosing")))
         upper, lower = num(r.get("psGelStaMax")), num(r.get("psGelStaMin"))
         seen.add(code)
@@ -426,9 +425,9 @@ def candles_from_rows(rows, market=None, now=None):
     # (در تعطیلی/پنجشنبه هیچ کندلی اضافه نمی‌شود)
     now = now or datetime.now(TZ)
     today = int(now.strftime("%Y%m%d"))
-    if (market and d[-1] < today and now.weekday() in TRADING_WEEKDAYS
+    lc = (num(market["row"].get(key)) or market["price"]) if market else 0.0
+    if (market and lc > 0 and d[-1] < today and now.weekday() in TRADING_WEEKDAYS
             and now.hour >= 9 and market["trades"] > 0):
-        lc = num(market["row"].get(key)) or market["price"]
         lv = market["volume"]
         if not (abs(lc - c[-1]) < 1e-9 and abs(lv - v[-1]) < 1):
             lh = num(market["row"].get("pMax")) or lc
