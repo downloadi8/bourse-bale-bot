@@ -2,7 +2,7 @@ name: BourseYar Scan
 
 on:
   schedule:
-    - cron: "40 18 * * 6,0,1,2,3"   # 22:10 تهران (UTC+3:30)، شنبه تا چهارشنبه
+    - cron: "40 18 * * 6,0,1,2,3"
   workflow_dispatch:
 
 permissions:
