@@ -58,7 +58,8 @@ TZ = ZoneInfo("Asia/Tehran")
 TRADING_WEEKDAYS = {5, 6, 0, 1, 2}      # شنبه تا چهارشنبه (Monday=0)
 ALLOWED_FLOWS = {1, 2, 4}               # بورس، فرابورس، پایه
 MAX_WORKERS = 8
-MAX_SCAN = 700                          # سقف نماد، به ترتیب ارزش معاملات
+MAX_SCAN = 700                          # سقف نماد وقتی بازار باز است (به ترتیب ارزش معاملات)
+MAX_SCAN_CLOSED = 1300                  # سقف نماد وقتی بازار بسته است (فیلدهای امروز صفرند)
 MIN_HISTORY = 120
 MIN_VALUE_RIAL = 3e10                   # حداقل ارزش معاملات روز: ۳ میلیارد تومان
 MIN_TRADES = 30
@@ -315,35 +316,55 @@ def parse_board(row):
             "queue_buy": bid1 > 0 and ask1 == 0, "queue_sell": ask1 > 0 and bid1 == 0}
 
 
-def build_universe(rows):
-    out, seen = [], set()
+def build_universe(rows, stats=None):
+    """فهرست سهام قابل اسکن. اگر بازار بسته باشد (تعطیلی/پنجشنبه) فیلدهای امروز مثل zTotTran و
+    qTotCap صفرند؛ در این حالت فیلتر نقدشوندگی از روی تاریخچه انجام می‌شود، نه از روی مارکت‌واچ."""
+    st = stats if stats is not None else {}
+    for k in ("total", "no_code", "bad_flow", "not_equity", "no_price", "illiquid"):
+        st[k] = 0
+    cands, seen = [], set()
     for r in rows:
         if not isinstance(r, dict):
             continue
+        st["total"] += 1
         code = get_text(r, ["insCode", "inscode"])
         sym = fa(get_text(r, ["lVal18AFC", "lva", "symbol"]))
         name = fa(get_text(r, ["lVal30", "name"]))
         if not code or not sym or code in seen:
+            st["no_code"] += 1
             continue
         flow = int(num(r.get("flow")) or num(r.get("_flow")))
-        if flow not in ALLOWED_FLOWS or not is_equity(r, sym, name):
+        if flow not in ALLOWED_FLOWS:
+            st["bad_flow"] += 1
             continue
-        price = first_pos(r, ["pDrCotVal", "pClosing"])
-        trades, value = num(r.get("zTotTran")), num(r.get("qTotCap"))
-        if price <= 0 or trades < MIN_TRADES or value < MIN_VALUE_RIAL:
+        if not is_equity(r, sym, name):
+            st["not_equity"] += 1
+            continue
+        price = first_pos(r, ["pDrCotVal", "pClosing", "priceYesterday"])
+        if price <= 0:
+            st["no_price"] += 1
             continue
         last = max(price, num(r.get("pClosing")))
         upper, lower = num(r.get("psGelStaMax")), num(r.get("psGelStaMin"))
         seen.add(code)
-        out.append({
+        cands.append({
             "code": code, "symbol": sym, "name": name, "flow": flow, "price": price,
             "yesterday": num(r.get("priceYesterday")) or price,
-            "volume": num(r.get("qTotTran5J")), "trades": trades, "value": value,
+            "volume": num(r.get("qTotTran5J")), "trades": num(r.get("zTotTran")),
+            "value": num(r.get("qTotCap")),
             "limit_up": upper > 0 and last >= upper * 0.998,
             "limit_down": lower > 0 and 0 < price <= lower * 1.002,
             "board": parse_board(r), "row": r,
         })
-    out.sort(key=lambda s: s["value"], reverse=True)
+    active = bool(cands) and sum(1 for c in cands if c["trades"] > 0) >= 0.2 * len(cands)
+    st["market_active"] = active
+    if active:
+        out = [c for c in cands if c["trades"] >= MIN_TRADES and c["value"] >= MIN_VALUE_RIAL]
+        st["illiquid"] = len(cands) - len(out)
+    else:
+        out = cands
+    out.sort(key=lambda c: c["value"], reverse=True)
+    st["accepted"] = len(out)
     return out
 
 
@@ -732,14 +753,18 @@ def fund_metrics(ent, price):
 # ===================== تحلیل یک نماد =====================
 def analyze_core(stock, rows, money_raw):
     cd = candles_from_rows(rows, stock)
+    price = cd["c"][-1]                      # برای کندل آخر، قیمت تعدیل‌شده با قیمت خام برابر است
+    turnover = median(c * v for c, v in zip(cd["c"][-20:], cd["v"][-20:]))
+    if turnover < MIN_VALUE_RIAL:
+        raise Skip("illiquid")
     S = compute_series(cd["c"], cd["h"], cd["l"], cd["v"])
     i = len(cd["c"]) - 1
     f = snapshot(S, i)
     if not f:
         raise Skip("insufficient_indicators")
-    flow = flow_metrics(money_raw, stock["price"])
+    flow = flow_metrics(money_raw, price)
     setup = classify_setup(f, flow["ratio"] if flow else None)
-    return {"stock": stock, "symbol": stock["symbol"], "code": stock["code"], "price": stock["price"],
+    return {"stock": stock, "symbol": stock["symbol"], "code": stock["code"], "price": price,
             "dates": cd["d"], "closes": cd["c"], "data_date": cd["d"][-1], "adj_recent": cd["adj_recent"],
             "f": f, "tech": tech_score(f), "setup": setup, "flow": flow,
             "board": stock["board"], "plan": trade_plan(S, i, f, setup)}
@@ -953,12 +978,15 @@ def build_report(results, meta, sectors, self_test):
         cats[k].sort(key=lambda x: x["score"], reverse=True)
     L = ["🧠 بورس‌یار v7 | فیلتر چندستونی", "━━━━━━━━━━━━━━━━━━",
          f"📅 داده تا: {jdate(meta['data_date'])} | اجرا: {datetime.now(TZ):%H:%M}",
-         f"🔍 بازار {meta['market']} | واجد شرایط {meta['universe']} | تحلیل‌شده {len(results)} | ناموفق {meta['failed']}",
+         f"🔍 بازار {meta['market']} | واجد شرایط {meta['universe']} | تحلیل‌شده {len(results)} | "
+         f"کم‌نقد {meta.get('illiquid', 0)} | ناموفق {meta['failed']}",
          "پوشش: فنی ✅ | پول %d | تابلو %d | بنیادی %d" % (
              sum(1 for r in results if r["flow"]), sum(1 for r in results if r["board"].get("valid")),
              sum(1 for r in results if r["fund"])), "",
          f"🟢 کاندید {cnt['CAND']} | 🔥 قوی-اشباع {cnt['HOT']} | 👀 تحت نظر {cnt['WATCH']}",
          f"🚪 صف/سقف خرید {cnt['QUEUE']} | ⛔ صف فروش {cnt['SELLQ']} | 🔻 نزولی {cnt['DOWN']} | ⚪ بقیه {cnt['OTHER']}"]
+    if not meta.get("active", True):
+        L.insert(4, "ℹ️ بازار بسته است؛ تحلیل روی آخرین جلسه‌ی معاملاتی است.")
     if sectors:
         L.append("🏭 صنایع داغ: " + " | ".join(f"{s['name']} ({s['ret20']:+.0f}%)" for s in sectors[:3]))
     L.append("━━━━━━━━━━━━━━━━━━")
@@ -1015,11 +1043,15 @@ def main():
     if not market:
         send_bale("❌ پاسخ بازار TSETMC خالی است.")
         raise RuntimeError("empty market")
-    universe = build_universe(market)
-    scan = universe[:MAX_SCAN]
+    stats = {}
+    universe = build_universe(market, stats)
+    logging.info("UNIVERSE: %s", stats)
+    scan = universe[:MAX_SCAN if stats.get("market_active") else MAX_SCAN_CLOSED]
     if not scan:
-        send_bale("⚠️ هیچ سهمی از فیلتر عبور نکرد.")
-        raise RuntimeError("no stocks")
+        diag = json.dumps(stats, ensure_ascii=False)
+        if not args.dry:
+            send_bale("⚠️ هیچ سهمی از فیلتر عبور نکرد.\n" + diag)
+        raise RuntimeError("no stocks: " + diag)
 
     results, fails = [], {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
@@ -1053,7 +1085,9 @@ def main():
     save_state("info_cache.json", info_cache)
 
     meta = {"data_date": data_date, "market": len(market), "universe": len(universe),
-            "failed": sum(fails.values()), "elapsed": time.time() - t0}
+            "failed": sum(v for k, v in fails.items() if k != "illiquid"),
+            "illiquid": fails.get("illiquid", 0), "active": stats.get("market_active", True),
+            "elapsed": time.time() - t0}
     text = build_report(results, meta, sectors, self_test)
     print(text)
     if not args.dry and not send_bale(text):
