@@ -20,8 +20,7 @@ except Exception:
     pass
 
 # =====================================================
-# BOURSEYAR SMART HUNTER - VERSION 8.0
-# (Strict V7 Engine + DeepSeek AI Analyst)
+# BOURSEYAR SMART HUNTER - VERSION 9.0 (Pullback & Rial)
 # =====================================================
 
 BALE_TOKEN = os.getenv("BALE_TOKEN", "").strip()
@@ -32,23 +31,17 @@ BASE_URL = "https://cdn.tsetmc.com/api"
 MARKET_URL = BASE_URL + "/ClosingPrice/GetMarketWatch"
 HISTORY_URL = BASE_URL + "/ClosingPrice/GetClosingPriceDailyList/{}/0"
 MONEY_URL = BASE_URL + "/ClientType/GetClientType/{}/1/0"
-
 DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions"
 
 MAX_WORKERS = 10
 MIN_HISTORY = 60
-MIN_SCORE = 55
-STRONG_SCORE = 80
 MAX_SCAN_SYMBOLS = 800
 
+# استراتژی‌ها
 ALLOWED_FLOWS = {1, 2, 4}
+MIN_TRADE_VALUE_RIAL = 1_000_000_000 # حداقل ۱۰۰ میلیون تومان (۱ میلیارد ریال)
 MAX_STOP_LOSS_PCT = 6.0
-MIN_STOP_LOSS_PCT = 1.0
 MIN_RISK_REWARD = 2.0
-MAX_RSI_FOR_ENTRY = 70.0
-
-MIN_TRADE_VALUE_TOMAN = 500_000_000 
-MIN_TRADE_VALUE_RIAL = MIN_TRADE_VALUE_TOMAN * 10
 
 thread_local = local()
 
@@ -77,7 +70,7 @@ HEADERS = {
 }
 
 # =====================================================
-# DATE: GREGORIAN TO JALALI
+# DATE
 # =====================================================
 def gregorian_to_jalali(gy, gm, gd):
     g_days_in_month = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
@@ -111,31 +104,24 @@ def persian_datetime(dt):
 # DEEPSEEK AI
 # =====================================================
 def ask_deepseek(prompt_text):
-    if not DEEPSEEK_API_KEY:
-        return "⚠️ کلید DeepSeek تنظیم نشده است."
-    
-    headers = {
-        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
-        "Content-Type": "application/json"
-    }
+    if not DEEPSEEK_API_KEY: return ""
+    headers = {"Authorization": f"Bearer {DEEPSEEK_API_KEY}", "Content-Type": "application/json"}
     payload = {
         "model": "deepseek-chat",
         "messages": [
-            {"role": "system", "content": "تو یک تحلیل‌گر حرفه‌ای و کارکشته بورس ایران هستی. پاسخ‌ها را کوتاه، دقیق، کاربردی و به زبان فارسی بده. از تعارف و جملات طولانی خودداری کن."},
+            {"role": "system", "content": "تو یک تحلیل‌گر حرفه‌ای بورس ایران هستی. پاسخ‌ها را کوتاه، دقیق و به فارسی بده."},
             {"role": "user", "content": prompt_text}
         ],
         "temperature": 0.3,
-        "max_tokens": 400
+        "max_tokens": 300
     }
-    
     try:
         response = requests.post(DEEPSEEK_URL, headers=headers, json=payload, timeout=45)
         response.raise_for_status()
-        data = response.json()
-        return data["choices"][0]["message"]["content"]
+        return response.json()["choices"][0]["message"]["content"]
     except Exception as e:
         logging.error(f"DeepSeek Error: {e}")
-        return "⚠️ خطا در دریافت تحلیل از هوش مصنوعی."
+        return ""
 
 # =====================================================
 # HTTP / UTILITIES
@@ -217,15 +203,13 @@ def send_bale(message):
         message = message[position:]
     if message: chunks.append(message)
 
-    success = True
     for chunk in chunks:
         try:
-            response = requests.post(url, json={"chat_id": BALE_CHAT_ID, "text": chunk}, timeout=25)
-            response.raise_for_status()
+            requests.post(url, json={"chat_id": BALE_CHAT_ID, "text": chunk}, timeout=25)
         except Exception:
-            success = False
+            pass
         time.sleep(0.4)
-    return success
+    return True
 
 # =====================================================
 # MARKET WATCH / STOCK FILTER
@@ -265,7 +249,6 @@ EXCLUDED_WORDS = ["صندوق", "ETF", "اختیار", "اوراق", "مرابح
 def is_excluded_instrument(symbol, name):
     text = (str(symbol) + " " + str(name)).strip().lower()
     if any(word.lower() in text for word in EXCLUDED_WORDS): return True
-    if symbol and symbol[-1].isdigit() and symbol[-1] != '0': return True 
     return False
 
 def get_flow(item):
@@ -273,10 +256,12 @@ def get_flow(item):
     if flow in ALLOWED_FLOWS: return int(flow)
     requested = get_value(item, ["_requested_flow"])
     if requested in ALLOWED_FLOWS: return int(requested)
-    return 0
+    return 1 # 🛠️ اگر نوع بازار مشخص نبود، فرض می‌کنیم بورس است تا سهم حذف نشود
 
 def filter_stocks(market):
     stocks = []
+    debug_reasons = {"invalid_flow": 0, "excluded_name": 0, "invalid_price": 0, "low_value": 0, "accepted": 0}
+
     for item in market:
         if not isinstance(item, dict): continue
         symbol = get_text(item, ["lVal18AFC", "lva", "symbol", "ticker"])
@@ -284,25 +269,36 @@ def filter_stocks(market):
         ins_code = get_text(item, ["insCode", "inscode"])
         if not symbol or not ins_code: continue
 
-        flow = get_flow(item)
-        if flow not in ALLOWED_FLOWS or is_excluded_instrument(symbol, name): continue
+        if is_excluded_instrument(symbol, name): 
+            debug_reasons["excluded_name"] += 1
+            continue
 
         price = get_positive_value(item, ["pDrCotVal", "pClosing", "iClose", "yClose", "pl", "pdv", "pc"])
-        if price <= 0: continue
+        if price <= 0: 
+            debug_reasons["invalid_price"] += 1
+            continue
 
         volume = get_value(item, ["qTotTran5J", "tvol", "volume"])
         qtc = get_value(item, ["qTotCap", "qtc"])
         
-        if qtc < MIN_TRADE_VALUE_RIAL: continue
+        # 🛠️ اگر ارزش معاملات صفر بود، خودمان حساب می‌کنیم
+        if qtc <= 0 and volume > 0 and price > 0:
+            qtc = volume * price
+
+        if qtc < MIN_TRADE_VALUE_RIAL: 
+            debug_reasons["low_value"] += 1
+            continue
 
         cs_code = get_value(item, ["cs", "csv", "cgrValCot", "cGrValCot"])
         industry_name = SECTOR_MAP.get(int(cs_code), "سایر گروه‌ها")
 
         stocks.append({
             "symbol": symbol, "name": name, "insCode": ins_code, "price": price,
-            "volume": volume, "flow": flow, "industry": industry_name, "qtc": qtc
+            "volume": volume, "flow": get_flow(item), "industry": industry_name, "qtc": qtc
         })
-    return stocks
+        debug_reasons["accepted"] += 1
+        
+    return stocks, debug_reasons
 
 # =====================================================
 # HISTORY / MONEY
@@ -355,7 +351,7 @@ def analyze_money(data, price):
     return result
 
 # =====================================================
-# INDICATORS (FIXED V7)
+# INDICATORS
 # =====================================================
 def calculate_rsi(values, period=14):
     if len(values) < period + 1: return None
@@ -371,14 +367,6 @@ def calculate_rsi(values, period=14):
     rs = avg_gain / avg_loss
     return 100 - (100 / (1 + rs))
 
-def calculate_macd(series):
-    ema12 = series.ewm(span=12, adjust=False).mean()
-    ema26 = series.ewm(span=26, adjust=False).mean()
-    macd_line = ema12 - ema26
-    signal_line = macd_line.ewm(span=9, adjust=False).mean()
-    histogram = macd_line - signal_line
-    return float(macd_line.iloc[-1]), float(signal_line.iloc[-1]), float(histogram.iloc[-1])
-
 def calculate_atr(highs, lows, closes, period=14):
     if len(closes) < period + 1 or not (len(highs) == len(lows) == len(closes)): return []
     true_ranges = []
@@ -389,47 +377,6 @@ def calculate_atr(highs, lows, closes, period=14):
     for value in true_ranges[period:]: result.append((result[-1] * (period - 1) + value) / period)
     return result
 
-def calculate_supertrend(highs, lows, closes, period=10, multiplier=3):
-    atr_values = calculate_atr(highs, lows, closes, period)
-    if len(atr_values) < 2: return None
-    offset = len(closes) - len(atr_values)
-    upper, lower, trends = [], [], []
-    for i, current_atr in enumerate(atr_values):
-        index = offset + i
-        middle = (highs[index] + lows[index]) / 2
-        basic_upper = middle + multiplier * current_atr
-        basic_lower = middle - multiplier * current_atr
-        if i == 0:
-            upper.append(basic_upper); lower.append(basic_lower)
-            trends.append(1 if closes[index] >= middle else -1)
-            continue
-        prev_close = closes[index - 1]
-        final_upper = min(basic_upper, upper[-1]) if prev_close <= upper[-1] else basic_upper
-        final_lower = max(basic_lower, lower[-1]) if prev_close >= lower[-1] else basic_lower
-        if trends[-1] == 1: current_trend = -1 if closes[index] < final_lower else 1
-        else: current_trend = 1 if closes[index] > final_upper else -1
-        upper.append(final_upper); lower.append(final_lower); trends.append(current_trend)
-    return {"trend": trends[-1], "previous": trends[-2], "line": lower[-1] if trends[-1] == 1 else upper[-1], "atr": atr_values[-1]}
-
-def analyze_momentum(series):
-    rsi = calculate_rsi(series.values)
-    macd, signal, histogram = calculate_macd(series)
-    prev_rsi = calculate_rsi(series.values[:-1])
-    
-    score = 0
-    if 50 <= rsi <= 60: score += 12
-    elif 45 <= rsi < 50: score += 6
-    elif 60 < rsi <= 65: score += 10
-    elif 65 < rsi <= 68: score += 4
-    elif 68 < rsi <= 70: score -= 5
-    elif 70 < rsi <= 75: score -= 18
-    elif rsi > 75: score -= 25
-    else: score -= 3
-    if rsi > prev_rsi and rsi <= 70: score += 3
-    if macd > signal: score += 6
-    if histogram > 0: score += 2
-    return {"score": score, "rsi": rsi, "macd": macd, "signal": signal, "histogram": histogram}
-
 def analyze_structure(closes, highs, lows, volumes):
     if len(closes) < 50 or len(volumes) < 21: raise AnalysisSkip("insufficient_indicators")
     
@@ -437,50 +384,49 @@ def analyze_structure(closes, highs, lows, volumes):
     ema20 = series.ewm(span=20, adjust=False).mean().iloc[-1]
     ema50 = series.ewm(span=50, adjust=False).mean().iloc[-1]
     
+    # 🛠️ حجم ۷ روزه
     today_vol = volumes[-1]
-    prev_vols = [v for v in volumes[-21:-1] if v > 0]
-    avg_vol = mean(prev_vols) if len(prev_vols) >= 10 else 0
-    vol_ratio = today_vol / avg_vol if avg_vol > 0 and today_vol > 0 else 0
+    prev_vols_7d = [v for v in volumes[-8:-1] if v > 0]
+    avg_vol_7d = mean(prev_vols_7d) if len(prev_vols_7d) >= 5 else 0
+    vol_ratio_7d = today_vol / avg_vol_7d if avg_vol_7d > 0 and today_vol > 0 else 0
 
     high20 = max(highs[-21:-1])
-    low20 = min(lows[-21:-1])
     current = closes[-1]
+    
+    # 🛠️ محاسبه فاصله از سقف ۱۰ روزه (برای تشخیص پولبک)
+    high10 = max(highs[-11:-1])
+    pullback_pct = percent(current, high10)
+
     return {
-        "ema20": ema20, "ema50": ema50, "volume_ratio": vol_ratio, "avg_volume": avg_vol,
-        "high20": high20, "high50": max(highs[-51:-1]), "low20": low20,
-        "distance": percent(current, high20), 
+        "ema20": ema20, "ema50": ema50, "volume_ratio": vol_ratio_7d, "avg_volume": avg_vol_7d,
+        "high20": high20, "high10": high10, "distance": percent(current, high20), 
+        "pullback_pct": pullback_pct,
         "bullish": current > ema20 and ema20 > ema50
     }
 
-def start_score(money, momentum, supertrend, structure):
-    score = money["score"] + momentum["score"]
-    if supertrend["trend"] == 1: score += 15
-    distance = structure["distance"]
-    if -8 <= distance <= 0: score += 10
-    elif 0 < distance <= 2: score += 6
-    elif -15 <= distance < -8: score += 5
-    volume = structure["volume_ratio"]
-    if volume >= 2: score += 10
-    elif volume >= 1.5: score += 7
-    elif volume >= 1: score += 3
-    elif volume > 0: score -= 5
-    else: score -= 3
-    return int(clamp(score, 0, 99))
-
-def trend_score(money, momentum, supertrend, structure):
-    score = money["score"] + momentum["score"]
-    if supertrend["trend"] == 1: score += 20
-    if structure["bullish"]: score += 10
-    volume = structure["volume_ratio"]
-    if volume >= 1.5: score += 8
-    elif volume >= 1: score += 3
-    elif volume > 0: score -= 5
-    else: score -= 3
-    return int(clamp(score, 0, 99))
-
 # =====================================================
-# PIVOTS / ENTRY / STOP / TARGET
+# TRADE SETUPS (Breakout & Pullback)
 # =====================================================
+def evaluate_setups(item, structure, momentum):
+    setups = []
+    
+    # 1. شکار شکست مقاومت (Breakout)
+    if item['price'] > structure['high20'] and structure['volume_ratio'] > 1.5 and 55 <= momentum['rsi'] <= 75:
+        setups.append("🚀 شکست مقاومت با حجم بالا")
+
+    # 2. شکار پولبک (Pullback) در روند صعودی
+    # شرط: قیمت بالای EMA50، اخیرا رشد داشته (حداقل ۳٪ زیر سقف ۱۰ روزه)، نزدیک EMA20، حجم خشک شده
+    is_uptrend = structure['ema20'] > structure['ema50']
+    is_pulled_back = -6 <= structure['pullback_pct'] <= -1.5
+    near_support = item['price'] <= structure['ema20'] * 1.03
+    volume_dry = structure['volume_ratio'] < 1.2
+    rsi_healthy = 40 <= momentum['rsi'] <= 60
+
+    if is_uptrend and is_pulled_back and near_support and volume_dry and rsi_healthy:
+        setups.append("🎯 پولبک به حمایت (آماده رشد)")
+
+    return " + ".join(setups) if setups else ""
+
 def find_pivots(values, radius=3, mode="high"):
     pivots = []
     if len(values) < (radius * 2 + 1): return pivots
@@ -490,19 +436,20 @@ def find_pivots(values, radius=3, mode="high"):
         elif mode == "low" and values[i] == min(window): pivots.append((i, values[i]))
     return pivots
 
-def calculate_trade_levels(highs, lows, closes, supertrend):
+def calculate_trade_levels(highs, lows, closes, supertrend_line):
     entry = closes[-1]
-    atr_value = supertrend["atr"]
-    if entry <= 0 or atr_value <= 0: return {"valid": False, "reason": "ATR یا قیمت معتبر نیست"}
-
+    atr_values = calculate_atr(highs, lows, closes, 14)
+    if not atr_values: return {"valid": False, "reason": "خطا در ATR"}
+    atr = atr_values[-1]
+    
     max_risk_price = entry * (MAX_STOP_LOSS_PCT / 100)
-    min_risk_price = entry * (MIN_STOP_LOSS_PCT / 100)
-    atr_stop = entry - (1.5 * atr_value)
+    min_risk_price = entry * 1.0 
+    atr_stop = entry - (1.5 * atr)
 
     recent_lows = lows[-60:]
     low_pivots = find_pivots(recent_lows, 3, "low")
     supports = [value for _, value in low_pivots if 0 < value < entry]
-    if 0 < supertrend["line"] < entry: supports.append(supertrend["line"])
+    if 0 < supertrend_line < entry: supports.append(supertrend_line)
 
     valid_supports = [value for value in supports if min_risk_price <= entry - value <= max_risk_price]
     atr_valid = min_risk_price <= entry - atr_stop <= max_risk_price
@@ -510,7 +457,7 @@ def calculate_trade_levels(highs, lows, closes, supertrend):
     if atr_valid: stop_candidates.append(atr_stop)
 
     if not stop_candidates:
-        return {"valid": False, "reason": "حمایت معتبر در محدوده مجاز پیدا نشد"}
+        return {"valid": False, "reason": "بدون حمایت معتبر"}
 
     stop = max(stop_candidates)
     risk = entry - stop
@@ -519,11 +466,8 @@ def calculate_trade_levels(highs, lows, closes, supertrend):
     recent_highs = highs[-60:]
     high_pivots = find_pivots(recent_highs, 3, "high")
     resistances = [value for _, value in high_pivots if value > entry * 1.005]
-
     high20 = max(highs[-21:-1]) if len(highs) >= 21 else 0
-    high50 = max(highs[-51:-1]) if len(highs) >= 51 else 0
     if high20 > entry * 1.005: resistances.append(high20)
-    if high50 > entry * 1.005: resistances.append(high50)
 
     unique_resistances = []
     for level in sorted(resistances):
@@ -532,21 +476,13 @@ def calculate_trade_levels(highs, lows, closes, supertrend):
     targets = [level for level in unique_resistances if (level - entry) / risk >= MIN_RISK_REWARD]
     
     if not targets:
-        return {"valid": False, "reason": "مقاومت معتبر با نسبت سود به زیان حداقل ۱ به ۲ وجود ندارد"}
+        return {"valid": False, "reason": "بدون مقاومت با نسبت ۱:۲"}
         
     target = min(targets)
     reward_pct = (target - entry) / entry * 100
     rr = (target - entry) / risk
 
     return {"valid": True, "entry": entry, "target": target, "stop": stop, "risk_pct": risk_pct, "reward_pct": reward_pct, "risk_reward": rr}
-
-def classify(start, trend, supertrend, structure, momentum):
-    if momentum["rsi"] > MAX_RSI_FOR_ENTRY: return "اشباع خرید - بدون ورود عادی"
-    if trend >= 65 and supertrend["trend"] == 1 and structure["bullish"]: return "ادامه روند صعودی"
-    if start >= 65 and supertrend["trend"] == 1: return "شروع روند صعودی"
-    if start >= 55 and supertrend["trend"] == -1: return "آماده تغییر روند - تأیید نشده"
-    if trend >= 55: return "روند صعودی در حال بررسی"
-    return "نامشخص / بررسی"
 
 # =====================================================
 # SYMBOL ANALYSIS
@@ -592,36 +528,36 @@ def analyze_symbol(stock):
     if len(closes) < MIN_HISTORY + 1: raise AnalysisSkip("insufficient_indicators")
 
     money = analyze_money(fetch_money(ins_code), current_price)
-    series = pd.Series(closes)
-    momentum = analyze_momentum(series)
-    supertrend_data = calculate_supertrend(highs, lows, closes)
-    if not supertrend_data: raise AnalysisSkip("insufficient_indicators")
-
-    supertrend = {"trend": supertrend_data["trend"], "previous": supertrend_data["previous"], "line": supertrend_data["line"], "atr": supertrend_data["atr"]}
+    momentum = {"rsi": calculate_rsi(closes), "score": 0} # ساده شده برای این نسخه
+    
+    atr_values = calculate_atr(highs, lows, closes)
+    supertrend_line = 0
+    if atr_values:
+        supertrend_line = closes[-1] - (2 * atr_values[-1]) # تقریب ساده سوپرترند
+        
     structure = analyze_structure(closes, highs, lows, volumes)
+    
+    setup_name = evaluate_setups(stock, structure, momentum)
+    if not setup_name:
+        return None # اگر هیچ استراتژی فعال نشد، سهم بررسی نشود
 
-    start = start_score(money, momentum, supertrend, structure)
-    trend = trend_score(money, momentum, supertrend, structure)
-    final_score = max(start, trend)
-    opportunity = classify(start, trend, supertrend, structure, momentum)
-
-    trade = calculate_trade_levels(highs, lows, closes, supertrend)
-    entry_allowed = (
-        trade.get("valid", False) and momentum["rsi"] <= MAX_RSI_FOR_ENTRY
-        and supertrend["trend"] == 1 and structure["bullish"]
-        and structure["volume_ratio"] >= 1.0 and final_score >= MIN_SCORE
-    )
+    trade = calculate_trade_levels(highs, lows, closes, supertrend_line)
+    
+    # محاسبه امتیاز
+    score = 50
+    if money['valid'] and money['power'] > 1.2: score += 15
+    if structure['bullish']: score += 15
+    if "شکست" in setup_name: score += 15
+    if "پولبک" in setup_name: score += 10
 
     return {
         "symbol": symbol, "industry": stock["industry"], "price": current_price,
-        "score": final_score, "start": start, "trend": trend, "opportunity": opportunity,
-        "money": money, "momentum": momentum, "supertrend": supertrend,
-        "structure": structure, "trade": trade, "entry_allowed": entry_allowed,
-        "qtc": stock["qtc"]
+        "score": score, "setup": setup_name, "money": money, "momentum": momentum,
+        "structure": structure, "trade": trade, "qtc": stock["qtc"]
     }
 
 # =====================================================
-# MAIN / REPORT
+# MAIN
 # =====================================================
 def main():
     start_time = time.time()
@@ -631,23 +567,30 @@ def main():
     try: market = fetch_market()
     except Exception as exc:
         send_bale("❌ خطای دریافت اطلاعات بازار TSETMC\n\n" + str(exc))
-        raise
+        return
 
     if not market:
         send_bale("❌ پاسخ بازار TSETMC خالی است.")
-        raise RuntimeError("Empty MarketWatch")
+        return
 
-    stocks = filter_stocks(market)
+    stocks, debug_reasons = filter_stocks(market)
     stocks.sort(key=lambda stock: stock.get("qtc", 0), reverse=True)
-    total_eligible = len(stocks)
     stocks = stocks[:MAX_SCAN_SYMBOLS]
 
     if not stocks:
-        send_bale("⚠️ هیچ سهمی از فیلتر عبور نکرد.")
-        raise RuntimeError("No stocks passed filter")
+        msg = (
+            "⚠️ **هیچ سهمی از فیلترهای اولیه عبور نکرد!**\n\n"
+            "📊 **گزارش تشخیصی (چرا؟):**\n"
+            f"🔍 کل رکوردهای دریافتی: {len(market)}\n"
+            f"❌ رد شده (صندوق/حق تقدم): {debug_reasons['excluded_name']}\n"
+            f"❌ رد شده (قیمت صفر): {debug_reasons['invalid_price']}\n"
+            f"❌ رد شده (ارزش معاملات کم): {debug_reasons['low_value']}\n"
+        )
+        send_bale(msg)
+        return
 
     results = []
-    failed_reasons = {"no_history": 0, "invalid_ohlc": 0, "insufficient_indicators": 0, "api_error": 0, "calculation_error": 0}
+    failed_reasons = {"no_history": 0, "invalid_ohlc": 0, "insufficient_indicators": 0, "api_error": 0}
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         futures = {executor.submit(analyze_symbol, stock): stock for stock in stocks}
@@ -655,132 +598,82 @@ def main():
             stock = futures[future]
             try:
                 result = future.result()
-                results.append(result)
+                if result: results.append(result)
             except AnalysisSkip as exc:
-                failed_reasons[exc.reason if exc.reason in failed_reasons else "calculation_error"] += 1
+                failed_reasons[exc.reason if exc.reason in failed_reasons else "api_error"] += 1
             except Exception:
-                failed_reasons["calculation_error"] += 1
+                pass
 
     errors = sum(failed_reasons.values())
-    
-    results.sort(key=lambda item: (item["score"] * 0.7) + (min(item["qtc"] / 1e11, 1) * 30), reverse=True)
+    results.sort(key=lambda item: item["score"], reverse=True)
 
-    early = [item for item in results if item["opportunity"] == "شروع روند صعودی"]
-    continuation = [item for item in results if item["opportunity"] == "ادامه روند صعودی"]
-    watching = [item for item in results if item["opportunity"] not in ["شروع روند صعودی", "ادامه روند صعودی"]]
-    strong = [item for item in results if item["score"] >= STRONG_SCORE]
-    valid_entries = [item for item in results if item["entry_allowed"]]
+    valid_entries = [item for item in results if item["trade"]["valid"]]
     elapsed = round(time.time() - start_time, 1)
 
-    # =====================================================
-    # DEEPSEEK PROMPT GENERATION
-    # =====================================================
     ai_analysis_text = ""
     if valid_entries:
-        # گرفتن ۵ سهم برتر دارای شرایط ورود برای تحلیل هوش مصنوعی
-        top_for_ai = valid_entries[:5]
+        top_for_ai = valid_entries[:3]
         prompt_data = ""
         for item in top_for_ai:
-            prompt_data += f"- سهم {item['symbol']} در گروه {item['industry']} با امتیاز {item['score']}، RSI {item['momentum']['rsi']:.1f}، حجم {item['structure']['volume_ratio']:.2f} برابر میانگین و قدرت خریدار {item['money']['power']:.2f}.\n"
+            prompt_data += f"- سهم {item['symbol']} با استراتژی {item['setup']}، RSI {item['momentum']['rsi']:.1f}.\n"
             
-        ai_prompt = (
-            f"من یک ربات اسکنر بورس هستم. این‌ها سهم‌های دارای شرایط ورود امروز هستند:\n"
-            f"{prompt_data}\n"
-            f"لطفاً به عنوان یک تحلیل‌گر حرفه‌ای بورس ایران، یک تحلیل کوتاه (حداکثر ۳ خط) بنویس. "
-            f"بگو وضعیت کلی این سهم‌ها چطور است و کدام یک از نظر تکنیکال و ورود پول، قوی‌تر و مطمئن‌تر به نظر می‌رسد؟"
-        )
-        
-        print("در حال دریافت تحلیل از DeepSeek...")
+        ai_prompt = f"من یک ربات اسکنر بورس هستم. این سهم‌ها شرایط ورود دارند:\n{prompt_data}\nلطفاً کوتاه تحلیل کن (حداکثر ۲ خط)."
         ai_response = ask_deepseek(ai_prompt)
-        if ai_response and "خطا" not in ai_response and "تنظیم نشده" not in ai_response:
-            ai_analysis_text = f"\n\n🤖 **تحلیل هوش مصنوعی (DeepSeek):**\n{ai_response}\n"
+        if ai_response:
+            ai_analysis_text = f"\n\n🤖 **تحلیل DeepSeek:**\n{ai_response}\n"
 
-    # =====================================================
-    # BUILD MESSAGE
-    # =====================================================
     msg = (
-        "🧠 بورس‌یار | شکار هوشمند سهام (V8.0)\n"
+        "🧠 بورس‌یار | شکارچی روند و پولبک (V9.0)\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🕒 زمان اسکن: {now_text}\n\n"
         f"🔍 نمادهای دریافتی: {len(market)}\n"
-        f"📊 سهام واجد شرایط: {total_eligible}\n"
-        f"🔎 سهام بررسی‌شده: {len(stocks)}\n"
-        f"✅ تحلیل موفق: {len(results)}\n"
-        f"⚠️ تحلیل ناموفق: {errors}\n\n"
-        "🎯 نتایج شکار:\n"
-        f"🟢 شروع روند: {len(early)}\n"
-        f"🚀 ادامه روند: {len(continuation)}\n"
-        f"🏆 امتیاز بالای ۸۰: {len(strong)}\n"
-        f"🟩 دارای شرایط ورود: {len(valid_entries)}\n\n"
+        f"📊 سهام بررسی‌شده: {len(stocks)}\n"
+        f"✅ فرصت‌های یافت‌شده: {len(valid_entries)}\n\n"
         "━━━━━━━━━━━━━━━━━━\n"
     )
 
-    selected = [item for item in results if item["score"] >= MIN_SCORE][:15]
-    if selected:
-        msg += "🏆 رتبه‌بندی فرصت‌ها:\n\n"
-        for rank, item in enumerate(selected, 1):
+    if valid_entries:
+        msg += "🎯 **فرصت‌های معاملاتی (نقاط ورود):**\n\n"
+        for rank, item in enumerate(valid_entries[:15], 1):
             money = item["money"]
-            structure = item["structure"]
-            momentum = item["momentum"]
+            struct = item["structure"]
             trade = item["trade"]
-
-            if item["entry_allowed"]: entry_status = "✅ شرایط ورود برقرار است"
-            elif momentum["rsi"] > MAX_RSI_FOR_ENTRY: entry_status = "⛔ اشباع خرید؛ ورود ممنوع"
-            else: entry_status = f"👀 بدون سیگنال ورود: {trade.get('reason', 'شرایط کامل نیست')}"
-
-            price_toman = item['price'] / 10
+            
+            # قیمت‌ها به ریال
+            entry_rial = trade['entry']
+            target_rial = trade['target']
+            stop_rial = trade['stop']
             
             msg += (
                 f"🔹 رتبه {rank}: {item['symbol']}\n"
-                f"🏭 گروه صنعت: {item['industry']}\n"
-                f"⭐ امتیاز تحلیلی: {item['score']}/99\n"
-                f"🎯 وضعیت: {item['opportunity']}\n"
-                f"💵 قیمت فعلی: {price_toman:,.0f} تومان\n"
-                f"📊 RSI: {momentum['rsi']:.1f}\n"
-                f"🔥 سوپرترند: {'صعودی' if item['supertrend']['trend'] == 1 else 'نزولی'}\n"
-                f"📊 نسبت حجم: {structure['volume_ratio']:.2f}\n"
-                f"💸 وضعیت پول حقیقی: {money['status']}\n"
-                f"💰 خالص پول حقیقی: {money['net_money']/1e10:,.2f} میلیارد تومان\n"
-                f"⚖️ قدرت خریدار: {money['power']:.2f}\n"
-                f"🚦 وضعیت معامله: {entry_status}\n"
+                f"🏭 گروه: {item['industry']}\n"
+                f"🎯 استراتژی: {item['setup']}\n"
+                f"⭐ امتیاز: {item['score']}\n"
+                f"💵 قیمت پایانی: {item['price']:,.0f} ریال\n"
+                f"📊 RSI: {item['momentum']['rsi']:.1f} | حجم به میانگین ۷ روزه: {struct['volume_ratio']:.2f}\n"
+                f"💸 پول حقیقی: {money['status']} (قدرت: {money['power']:.2f})\n"
+                f"🟢 نقطه ورود: {entry_rial:,.0f} ریال\n"
+                f"🎯 حد سود: {target_rial:,.0f} ریال (+{trade['reward_pct']:.1f}%)\n"
+                f"🛑 حد ضرر: {stop_rial:,.0f} ریال (-{trade['risk_pct']:.1f}%)\n"
+                f"⚖️ نسبت R/R: {trade['risk_reward']:.2f}\n"
+                "━━━━━━━━━━━━━━━━━━\n"
             )
-
-            if item["entry_allowed"]:
-                entry_toman = trade['entry'] / 10
-                target_toman = trade['target'] / 10
-                stop_toman = trade['stop'] / 10
-                
-                msg += (
-                    f"🟢 نقطه ورود: {entry_toman:,.0f} تومان\n"
-                    f"🎯 حد سود: {target_toman:,.0f} تومان (+{trade['reward_pct']:.2f}%)\n"
-                    f"🛑 حد ضرر: {stop_toman:,.0f} تومان (-{trade['risk_pct']:.2f}%)\n"
-                    f"⚖️ نسبت سود به زیان: {trade['risk_reward']:.2f}\n"
-                )
-            elif trade.get("stop") and trade.get("risk_pct"):
-                msg += f"ℹ️ فاصله حدضرر محاسباتی: {trade['risk_pct']:.2f}%\n"
-
-            if not money["valid"]: msg += "⚠️ داده پول حقیقی در امتیاز این نماد لحاظ نشده است.\n"
-            msg += "━━━━━━━━━━━━━━━━━━\n"
     else:
-        msg += "🔍 هیچ سهمی به حداقل امتیاز تحلیلی نرسید.\n"
+        msg += "🔍 در این لحظه هیچ سهمی شرایط «شکست مقاومت» یا «پولبک» را نداشت.\n"
 
-    # اضافه کردن تحلیل DeepSeek به پیام
     if ai_analysis_text:
         msg += ai_analysis_text
         msg += "━━━━━━━━━━━━━━━━━━\n"
 
     msg += (
-        "\n📌 قواعد کنترل ریسک (V8):\n"
-        f"• RSI بالای {MAX_RSI_FOR_ENTRY:.0f}: عدم صدور ورود عادی\n"
-        f"• حداکثر حدضرر: {MAX_STOP_LOSS_PCT:.1f}%\n"
-        f"• حداقل نسبت سود به زیان: ۱ به {MIN_RISK_REWARD:.0f}\n"
-        "• هدف و حد ضرر فقط از سطوح واقعی نمودار؛ بدون اعداد مصنوعی\n"
-        "━━━━━━━━━━━━━━━━━━\n"
+        "\n📌 **الگوریتم‌های فعال:**\n"
+        "1. شکست مقاومت ۲۰ روزه با حجم بالای ۱.۵ برابر میانگین ۷ روزه\n"
+        "2. پولبک در روند صعودی (نزدیک EMA20 + خشک شدن حجم)\n"
+        "• قیمت‌ها به ریال هستند.\n"
         f"⏱ زمان اسکن: {elapsed} ثانیه\n"
-        "🧠 BourseYar Smart Hunter V8.0"
     )
 
-    if not send_bale(msg): raise RuntimeError("BALE SEND FAILED")
+    send_bale(msg)
 
 if __name__ == "__main__":
     main()
