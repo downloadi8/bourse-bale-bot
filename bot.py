@@ -4,6 +4,7 @@ import sys
 import time
 import logging
 import requests
+import json
 import concurrent.futures
 import pandas as pd
 import numpy as np
@@ -19,16 +20,20 @@ except Exception:
     pass
 
 # =====================================================
-# BOURSEYAR SMART HUNTER - VERSION 7.0 (STRICT & CLEAN)
+# BOURSEYAR SMART HUNTER - VERSION 8.0
+# (Strict V7 Engine + DeepSeek AI Analyst)
 # =====================================================
 
 BALE_TOKEN = os.getenv("BALE_TOKEN", "").strip()
 BALE_CHAT_ID = os.getenv("BALE_CHAT_ID", "").strip()
+DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY", "").strip()
 
 BASE_URL = "https://cdn.tsetmc.com/api"
 MARKET_URL = BASE_URL + "/ClosingPrice/GetMarketWatch"
 HISTORY_URL = BASE_URL + "/ClosingPrice/GetClosingPriceDailyList/{}/0"
 MONEY_URL = BASE_URL + "/ClientType/GetClientType/{}/1/0"
+
+DEEPSEEK_URL = "https://api.deepseek.com/v1/chat/completions"
 
 MAX_WORKERS = 10
 MIN_HISTORY = 60
@@ -37,18 +42,16 @@ STRONG_SCORE = 80
 MAX_SCAN_SYMBOLS = 800
 
 ALLOWED_FLOWS = {1, 2, 4}
-MAX_STOP_LOSS_PCT = 6.0  # حداکثر حد ضرر ۶ درصد
+MAX_STOP_LOSS_PCT = 6.0
 MIN_STOP_LOSS_PCT = 1.0
 MIN_RISK_REWARD = 2.0
 MAX_RSI_FOR_ENTRY = 70.0
 
-# فیلتر حداقل ارزش معاملات برای ورود به اسکن (۵۰۰ میلیون تومان)
 MIN_TRADE_VALUE_TOMAN = 500_000_000 
 MIN_TRADE_VALUE_RIAL = MIN_TRADE_VALUE_TOMAN * 10
 
 thread_local = local()
 
-# دیکشنری اصلاح‌شده صنایع
 SECTOR_MAP = {
     56: "رایانه", 43: "فرآورده‌های نفتی", 57: "دارو", 31: "املاک",
     60: "منابع طبیعی", 17: "کشاورزی", 23: "فرآورده‌های نفتی", 44: "تجهیزات",
@@ -103,6 +106,36 @@ WEEKDAYS_FA = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجش�
 def persian_datetime(dt):
     jy, jm, jd = gregorian_to_jalali(dt.year, dt.month, dt.day)
     return f"{WEEKDAYS_FA[dt.weekday()]} {jd:02d} {['فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور', 'مهر', 'آبان', 'آذر', 'دی', 'بهمن', 'اسفند'][jm - 1]} {jy} - ساعت {dt:%H:%M}"
+
+# =====================================================
+# DEEPSEEK AI
+# =====================================================
+def ask_deepseek(prompt_text):
+    if not DEEPSEEK_API_KEY:
+        return "⚠️ کلید DeepSeek تنظیم نشده است."
+    
+    headers = {
+        "Authorization": f"Bearer {DEEPSEEK_API_KEY}",
+        "Content-Type": "application/json"
+    }
+    payload = {
+        "model": "deepseek-chat",
+        "messages": [
+            {"role": "system", "content": "تو یک تحلیل‌گر حرفه‌ای و کارکشته بورس ایران هستی. پاسخ‌ها را کوتاه، دقیق، کاربردی و به زبان فارسی بده. از تعارف و جملات طولانی خودداری کن."},
+            {"role": "user", "content": prompt_text}
+        ],
+        "temperature": 0.3,
+        "max_tokens": 400
+    }
+    
+    try:
+        response = requests.post(DEEPSEEK_URL, headers=headers, json=payload, timeout=45)
+        response.raise_for_status()
+        data = response.json()
+        return data["choices"][0]["message"]["content"]
+    except Exception as e:
+        logging.error(f"DeepSeek Error: {e}")
+        return "⚠️ خطا در دریافت تحلیل از هوش مصنوعی."
 
 # =====================================================
 # HTTP / UTILITIES
@@ -260,7 +293,6 @@ def filter_stocks(market):
         volume = get_value(item, ["qTotTran5J", "tvol", "volume"])
         qtc = get_value(item, ["qTotCap", "qtc"])
         
-        # فیلتر نقدشوندگی بر اساس ارزش معاملات (ریال)
         if qtc < MIN_TRADE_VALUE_RIAL: continue
 
         cs_code = get_value(item, ["cs", "csv", "cgrValCot", "cGrValCot"])
@@ -340,7 +372,6 @@ def calculate_rsi(values, period=14):
     return 100 - (100 / (1 + rs))
 
 def calculate_macd(series):
-    # 🛠️ اصلاح کامل هم‌ترازی زمانی با استفاده از پانداس
     ema12 = series.ewm(span=12, adjust=False).mean()
     ema26 = series.ewm(span=26, adjust=False).mean()
     macd_line = ema12 - ema26
@@ -406,7 +437,6 @@ def analyze_structure(closes, highs, lows, volumes):
     ema20 = series.ewm(span=20, adjust=False).mean().iloc[-1]
     ema50 = series.ewm(span=50, adjust=False).mean().iloc[-1]
     
-    # 🛠️ اصلاح حجم: اگر حجم امروز صفر است، حجم 0 را برمی‌گردانیم تا شرط رد شود
     today_vol = volumes[-1]
     prev_vols = [v for v in volumes[-21:-1] if v > 0]
     avg_vol = mean(prev_vols) if len(prev_vols) >= 10 else 0
@@ -449,7 +479,7 @@ def trend_score(money, momentum, supertrend, structure):
     return int(clamp(score, 0, 99))
 
 # =====================================================
-# PIVOTS / ENTRY / STOP / TARGET (STRICT V7)
+# PIVOTS / ENTRY / STOP / TARGET
 # =====================================================
 def find_pivots(values, radius=3, mode="high"):
     pivots = []
@@ -479,7 +509,6 @@ def calculate_trade_levels(highs, lows, closes, supertrend):
     stop_candidates = valid_supports[:]
     if atr_valid: stop_candidates.append(atr_stop)
 
-    # 🛠️ اصلاح: بدون حمایت معتبر، سیگنال رد می‌شود (حد ضرر مصنوعی حذف شد)
     if not stop_candidates:
         return {"valid": False, "reason": "حمایت معتبر در محدوده مجاز پیدا نشد"}
 
@@ -502,7 +531,6 @@ def calculate_trade_levels(highs, lows, closes, supertrend):
 
     targets = [level for level in unique_resistances if (level - entry) / risk >= MIN_RISK_REWARD]
     
-    # 🛠️ اصلاح: بدون مقاومت واقعی، تارگت مصنوعی ساخته نمی‌شود
     if not targets:
         return {"valid": False, "reason": "مقاومت معتبر با نسبت سود به زیان حداقل ۱ به ۲ وجود ندارد"}
         
@@ -552,7 +580,6 @@ def analyze_symbol(stock):
         date_value = int(num(row.get("dEven", 0)))
         if date_value: last_valid_date = max(last_valid_date, date_value)
 
-    # 🛠️ اصلاح حجم: دیگر حجم دیروز را جایگزین نمی‌کنیم
     if last_valid_date == today:
         closes[-1] = current_price
         highs[-1] = max(highs[-1], current_price)
@@ -636,8 +663,6 @@ def main():
 
     errors = sum(failed_reasons.values())
     
-    # 🛠️ رتبه‌بندی ترکیبی از امتیاز و نقدشوندگی (qtc)
-    # اینطوری سهم‌های با امتیاز مشابه، اما ارزش معاملات بالاتر، رتبه بهتری می‌گیرند
     results.sort(key=lambda item: (item["score"] * 0.7) + (min(item["qtc"] / 1e11, 1) * 30), reverse=True)
 
     early = [item for item in results if item["opportunity"] == "شروع روند صعودی"]
@@ -647,17 +672,41 @@ def main():
     valid_entries = [item for item in results if item["entry_allowed"]]
     elapsed = round(time.time() - start_time, 1)
 
+    # =====================================================
+    # DEEPSEEK PROMPT GENERATION
+    # =====================================================
+    ai_analysis_text = ""
+    if valid_entries:
+        # گرفتن ۵ سهم برتر دارای شرایط ورود برای تحلیل هوش مصنوعی
+        top_for_ai = valid_entries[:5]
+        prompt_data = ""
+        for item in top_for_ai:
+            prompt_data += f"- سهم {item['symbol']} در گروه {item['industry']} با امتیاز {item['score']}، RSI {item['momentum']['rsi']:.1f}، حجم {item['structure']['volume_ratio']:.2f} برابر میانگین و قدرت خریدار {item['money']['power']:.2f}.\n"
+            
+        ai_prompt = (
+            f"من یک ربات اسکنر بورس هستم. این‌ها سهم‌های دارای شرایط ورود امروز هستند:\n"
+            f"{prompt_data}\n"
+            f"لطفاً به عنوان یک تحلیل‌گر حرفه‌ای بورس ایران، یک تحلیل کوتاه (حداکثر ۳ خط) بنویس. "
+            f"بگو وضعیت کلی این سهم‌ها چطور است و کدام یک از نظر تکنیکال و ورود پول، قوی‌تر و مطمئن‌تر به نظر می‌رسد؟"
+        )
+        
+        print("در حال دریافت تحلیل از DeepSeek...")
+        ai_response = ask_deepseek(ai_prompt)
+        if ai_response and "خطا" not in ai_response and "تنظیم نشده" not in ai_response:
+            ai_analysis_text = f"\n\n🤖 **تحلیل هوش مصنوعی (DeepSeek):**\n{ai_response}\n"
+
+    # =====================================================
+    # BUILD MESSAGE
+    # =====================================================
     msg = (
-        "🧠 بورس‌یار | شکار هوشمند سهام (V7.0)\n"
+        "🧠 بورس‌یار | شکار هوشمند سهام (V8.0)\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"🕒 زمان اسکن: {now_text}\n\n"
         f"🔍 نمادهای دریافتی: {len(market)}\n"
         f"📊 سهام واجد شرایط: {total_eligible}\n"
         f"🔎 سهام بررسی‌شده: {len(stocks)}\n"
         f"✅ تحلیل موفق: {len(results)}\n"
-        f"⚠️ تحلیل ناموفق: {errors}\n"
-        f"   ↳ تاریخچه ناکافی: {failed_reasons['no_history']}\n"
-        f"   ↳ خطای شبکه/API: {failed_reasons['api_error']}\n\n"
+        f"⚠️ تحلیل ناموفق: {errors}\n\n"
         "🎯 نتایج شکار:\n"
         f"🟢 شروع روند: {len(early)}\n"
         f"🚀 ادامه روند: {len(continuation)}\n"
@@ -679,7 +728,6 @@ def main():
             elif momentum["rsi"] > MAX_RSI_FOR_ENTRY: entry_status = "⛔ اشباع خرید؛ ورود ممنوع"
             else: entry_status = f"👀 بدون سیگنال ورود: {trade.get('reason', 'شرایط کامل نیست')}"
 
-            # 🛠️ تبدیل قیمت‌ها به تومان برای خوانایی بهتر
             price_toman = item['price'] / 10
             
             msg += (
@@ -716,15 +764,20 @@ def main():
     else:
         msg += "🔍 هیچ سهمی به حداقل امتیاز تحلیلی نرسید.\n"
 
+    # اضافه کردن تحلیل DeepSeek به پیام
+    if ai_analysis_text:
+        msg += ai_analysis_text
+        msg += "━━━━━━━━━━━━━━━━━━\n"
+
     msg += (
-        "\n📌 قواعد کنترل ریسک (V7):\n"
+        "\n📌 قواعد کنترل ریسک (V8):\n"
         f"• RSI بالای {MAX_RSI_FOR_ENTRY:.0f}: عدم صدور ورود عادی\n"
         f"• حداکثر حدضرر: {MAX_STOP_LOSS_PCT:.1f}%\n"
         f"• حداقل نسبت سود به زیان: ۱ به {MIN_RISK_REWARD:.0f}\n"
         "• هدف و حد ضرر فقط از سطوح واقعی نمودار؛ بدون اعداد مصنوعی\n"
         "━━━━━━━━━━━━━━━━━━\n"
         f"⏱ زمان اسکن: {elapsed} ثانیه\n"
-        "🧠 BourseYar Smart Hunter V7.0"
+        "🧠 BourseYar Smart Hunter V8.0"
     )
 
     if not send_bale(msg): raise RuntimeError("BALE SEND FAILED")
