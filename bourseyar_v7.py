@@ -1,34 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-BourseYar v7.1 - فیلتر چندستونی بازار ایران
+BourseYar v7.2 — فیلتر چندستونی بازار ایران با تشخیص خودکار پول حقیقی.
 
-ستون‌ها (امتیاز هر ستون ۰ تا ۱، وزن‌ها در WEIGHTS):
-  فنی        : روند، مومنتوم، حجم، ساختار قیمت (روی قیمت تعدیل‌شده)
-  پول حقیقی  : نسبت خرید/فروش حقیقی امروز + میانگین ۵ روزه (ذخیره‌شده در state)
-  تابلو      : عمق ۵ ردیف خرید/فروش، صف خرید/فروش (فقط ساعت بازار؛ بعد از بسته شدن حذف می‌شود)
-  بنیادی     : P/E نسبت به صنعت، رشد EPS (از GetInstrumentInfo)
-  قدرت نسبی  : رتبه بازده ۲۰ و ۶۰ روزه در کل بازار + وضعیت صنعت
+ستون‌ها (امتیاز ۰..۱):
+  فنی (۳۰) | پول حقیقی (۲۵) | تابلو (۱۰) | بنیادی (۱۵) | قدرت نسبی (۲۰)
 
-ستونی که داده‌اش در دسترس نباشد از میانگین وزنی حذف می‌شود (صفر حساب نمی‌شود).
+کاندید فقط با رعایت همه‌ی شرایط:
+  - الگوی معتبر (BREAKOUT/PULLBACK/EARLY/SQUEEZE)
+  - امتیاز ≥ ۶۸ | پوشش ≥ MIN_COVERAGE | R/R ≥ ۱٫۲
+  - ورود پول حقیقی (اگر داده موجود) | عدم زیان‌دهی بنیادی
 
-کاندید بودن مستلزم:
-  * امتیاز ≥ CANDIDATE_SCORE
-  * الگوی معتبر (BREAKOUT/PULLBACK/EARLY/SQUEEZE)
-  * نسبت ریسک/بازده واقعی به مقاومت ≥ MIN_RR
-  * پوشش داده ≥ MIN_COVERAGE (۴ از ۵)
-  * ورود پول حقیقی مثبت و عدم زیان‌دهی بنیادی
+حالت‌ها:
+  پیش‌فرض       : اسکن + ارسال به بله
+  --dry         : اسکن + چاپ در ترمینال
+  --backtest    : ارزیابی ستون فنی روی تاریخچه
+  --fields      : تشخیص فیلدها و استراتژی پول حقیقی
 
-خودآزمایی:
-  --backtest : امتیاز فنی را روی تاریخچه می‌سنجد (بازده ۵/۱۰/۲۰ روز بعد، بدون نگاه به آینده)
-  خودکار     : سیگنال‌های قبلی ثبت می‌شوند و در اجراهای بعدی عملکردشان گزارش می‌شود
-
-اجرا:
-  python bourseyar_v7_1.py            اسکن و ارسال به بله
-  python bourseyar_v7_1.py --dry      اسکن و چاپ در ترمینال
-  python bourseyar_v7_1.py --backtest
-  python bourseyar_v7_1.py --fields   چاپ نام فیلدهای واقعی API (برای عیب‌یابی)
-
-ابزار غربالگری است، نه توصیه خرید.
+اجرا: python bourseyar_v7_2.py [--dry|--backtest|--fields]
 """
 import argparse
 import concurrent.futures
@@ -58,12 +46,11 @@ STATE_DIR = os.getenv("STATE_DIR", "state")
 BASE_URL = "https://cdn.tsetmc.com/api"
 MARKET_URL = BASE_URL + "/ClosingPrice/GetMarketWatch"
 HISTORY_URL = BASE_URL + "/ClosingPrice/GetClosingPriceDailyList/{}/0"
-MONEY_URL = BASE_URL + "/ClientType/GetClientType/{}/1/{}"   # {code}/{type}/{date}
 INFO_URL = BASE_URL + "/Instrument/GetInstrumentInfo/{}"
 
 TZ = ZoneInfo("Asia/Tehran")
-TRADING_WEEKDAYS = {5, 6, 0, 1, 2}      # شنبه تا چهارشنبه (Monday=0)
-ALLOWED_FLOWS = {1, 2, 4}               # بورس، فرابورس، پایه
+TRADING_WEEKDAYS = {5, 6, 0, 1, 2}
+ALLOWED_FLOWS = {1, 2, 4}
 MAX_WORKERS = 8
 MAX_SCAN = 700
 MAX_SCAN_CLOSED = 1300
@@ -74,8 +61,8 @@ MIN_TRADES = 30
 WEIGHTS = {"tech": 30, "flow": 25, "board": 10, "fund": 15, "rs": 20}
 CANDIDATE_SCORE = 68
 WATCH_SCORE = 55
-MIN_COVERAGE = 4          # از ۵ ستون — برای کاندید اجباری
-MIN_RR = 1.2              # حداقل نسبت ریسک/بازده واقعی به مقاومت
+MIN_COVERAGE = 4
+MIN_RR = 1.2
 HORIZONS = (5, 10, 20)
 
 SETUP_FA = {
@@ -103,7 +90,7 @@ class Skip(Exception):
         super().__init__(reason)
 
 
-# ===================== ابزارها =====================
+# ===================== ابزار عمومی =====================
 def fa(s):
     return (str(s or "").replace("ي", "ی").replace("ك", "ک")
             .replace("\u200c", " ").replace("\u200f", "").strip())
@@ -228,7 +215,7 @@ def get_json(url, params=None, retries=3, timeout=30):
             return data
         except Exception as exc:
             last = exc
-            time.sleep(1.2 * (attempt + 1))
+            time.sleep(1.0 * (attempt + 1))
     raise RuntimeError(str(last))
 
 
@@ -254,7 +241,7 @@ def send_bale(message):
         except Exception as exc:
             logging.error("BALE: %s", exc)
             ok = False
-        time.sleep(0.4)
+        time.sleep(0.3)
     return ok
 
 
@@ -371,7 +358,7 @@ def build_universe(rows, stats=None):
     return out
 
 
-# ===================== کندل‌ها و تعدیل قیمت =====================
+# ===================== کندل‌ها و تعدیل =====================
 def best_close_key(rows):
     best, best_hits = "pDrCotVal", -1
     for k in ("pDrCotVal", "pClosing"):
@@ -561,7 +548,6 @@ def compute_series(c, h, l, v):
 
 # ===================== ستون فنی =====================
 def snapshot(S, i):
-    """ویژگی‌های فنی در اندیس i؛ فقط از داده تا i استفاده می‌کند."""
     c, h, l, v = S["c"], S["h"], S["l"], S["v"]
     need = [S["ema20"][i], S["ema50"][i], S["rsi"][i], S["hist"][i], S["atr"][i], S["bw"][i]]
     if i < 60 or any(x is None for x in need) or S["trend"][i] == 0:
@@ -576,15 +562,12 @@ def snapshot(S, i):
     while i - age >= 0 and S["trend"][i - age] == S["trend"][i]:
         age += 1
     high20 = max(h[i - 20:i])
-
-    # مدت حضور متوالی RSI بالای ۷۰ (برای تفکیک HOT تازه از کهنه)
-    rsi_days_ob = 0
+    ob_days = 0
     for k in range(i, max(-1, i - 20), -1):
         if S["rsi"][k] is not None and S["rsi"][k] > 70:
-            rsi_days_ob += 1
+            ob_days += 1
         else:
             break
-
     return {
         "close": c[i], "ema20": S["ema20"][i], "ema50": S["ema50"][i],
         "ema50_up": S["ema50"][i] > S["ema50"][i - 5],
@@ -594,7 +577,7 @@ def snapshot(S, i):
         "st_age": age, "bw_pct": sum(1 for x in bw_hist if x <= S["bw"][i]) / len(bw_hist),
         "obv_up": S["obv"][i] > S["obv_ema"][i], "ret20": pct(c[i], c[i - 20]),
         "ret60": pct(c[i], c[i - 60]), "low10": min(l[i - 9:i + 1]),
-        "rsi_days_ob": rsi_days_ob,
+        "rsi_days_ob": ob_days,
     }
 
 
@@ -660,49 +643,102 @@ def trade_plan(S, i, f, setup):
             "resistance": res, "t2": entry + 2 * risk, "t3": entry + 3 * risk, "trigger": trig}
 
 
-# ===================== ستون‌های پول، تابلو، بنیادی =====================
-def _try_money(code, date):
-    """تلاش برای دریافت جریان پول حقیقی در تاریخ مشخص (0=امروز)."""
-    try:
-        data = get_json(MONEY_URL.format(code, date), retries=1, timeout=15)
-        r = data.get("clientType")
-        if isinstance(r, list):
-            return r[-1] if r else None
-        if isinstance(r, dict) and r:
-            return r
-    except Exception:
-        pass
+# ===================== پول حقیقی (تشخیص خودکار) =====================
+_MONEY_STRATEGY = None
+
+MONEY_URL_TEMPLATES = {
+    "cdn_today": "https://cdn.tsetmc.com/api/ClientType/GetClientType/{code}/1/0",
+    "cdn_latest": "https://cdn.tsetmc.com/api/ClientType/GetClientType/{code}/1/{latest}",
+    "direct_today": "https://tsetmc.com/api/ClientType/GetClientType/{code}/1/0",
+    "direct_latest": "https://tsetmc.com/api/ClientType/GetClientType/{code}/1/{latest}",
+    "old_today": "https://old.tsetmc.com/api/ClientType/GetClientType/{code}/1/0",
+}
+
+
+def _normalize_key(k):
+    return str(k).lower().replace("_", "").replace("-", "").replace(" ", "")
+
+
+def _find_field(d, *candidates):
+    if not isinstance(d, dict):
+        return 0.0
+    normed = {_normalize_key(k): v for k, v in d.items()}
+    for c in candidates:
+        nk = _normalize_key(c)
+        if nk in normed:
+            try:
+                return float(normed[nk])
+            except (ValueError, TypeError):
+                pass
+    return 0.0
+
+
+def _parse_client_type(data):
+    if not isinstance(data, dict):
+        return None
+    for key in ("clientType", "ClientType", "clientTypeHistory"):
+        ct = data.get(key)
+        if isinstance(ct, list) and ct:
+            items = [x for x in ct if isinstance(x, dict)]
+            if not items:
+                continue
+            items.sort(key=lambda x: str(x.get("recDate", "")), reverse=True)
+            return items[0]
+        if isinstance(ct, dict) and ct:
+            return ct
+    if any("buy" in str(k).lower() for k in data.keys()):
+        return data
     return None
 
 
-def fetch_money(code, last_date=0):
-    """
-    ابتدا امروز؛ اگر خالی بود (بازار بسته، تعطیلی، یا هنوز آپدیت نشده)،
-    تاریخ آخرین معامله‌ی تاریخچه را امتحان کن. این رفع‌کننده‌ی اصلی باگ
-    «پول 0» در تعطیلی و CDN lag است.
-    """
-    out = _try_money(code, 0)
-    if out:
-        return out
-    if last_date:
-        out = _try_money(code, last_date)
-        if out:
-            return out
-    return {}
-
-
 def flow_metrics(d, price):
-    def g(*keys):
-        for k in keys:
-            if k in d:
-                return num(d[k])
-        return 0.0
-    bv, sv = g("buy_I_Volume", "Buy_I_Volume"), g("sell_I_Volume", "Sell_I_Volume")
-    bc, sc = g("buy_CountI", "buy_I_Count", "Buy_CountI"), g("sell_CountI", "sell_I_Count", "Sell_CountI")
+    if not isinstance(d, dict) or not d:
+        return None
+    bv = _find_field(d, "buy_I_Volume", "Buy_I_Volume", "buyI_Volume", "buyRealVolume", "realBuyVolume")
+    sv = _find_field(d, "sell_I_Volume", "Sell_I_Volume", "sellI_Volume", "sellRealVolume", "realSellVolume")
+    bc = _find_field(d, "buy_CountI", "Buy_CountI", "buyI_Count", "buyRealCount", "realBuyCount")
+    sc = _find_field(d, "sell_CountI", "Sell_CountI", "sellI_Count", "sellRealCount", "realSellCount")
     if bv + sv <= 0:
         return None
-    power = (bv / max(bc, 1)) / (sv / max(sc, 1)) if sv > 0 else (5.0 if bv > 0 else 0.0)
-    return {"ratio": (bv - sv) / (bv + sv), "power": min(power, 5.0), "net": (bv - sv) * price}
+    power = (bv / max(bc, 1)) / (sv / max(sc, 1)) if sv > 0 and sc > 0 else (5.0 if bv > 0 else 0.0)
+    return {"ratio": (bv - sv) / (bv + sv), "power": min(power, 5.0), "net": (bv - sv) * price,
+            "buy_vol": bv, "sell_vol": sv, "buy_count": bc, "sell_count": sc}
+
+
+def _fetch_money_url(code, latest_date, strategy=None):
+    s = strategy or _MONEY_STRATEGY
+    if not s or s not in MONEY_URL_TEMPLATES:
+        return None
+    url = MONEY_URL_TEMPLATES[s].format(code=code, latest=latest_date or 0)
+    try:
+        raw = get_json(url, retries=1, timeout=10)
+        return _parse_client_type(raw)
+    except Exception:
+        return None
+
+
+def detect_money_strategy(samples):
+    global _MONEY_STRATEGY
+    for strategy in ("cdn_today", "cdn_latest", "direct_today", "direct_latest", "old_today"):
+        for code, latest in samples:
+            try:
+                data = _fetch_money_url(code, latest, strategy=strategy)
+                if data and flow_metrics(data, 1000.0):
+                    _MONEY_STRATEGY = strategy
+                    logging.info("money flow: strategy '%s' works", strategy)
+                    return strategy
+            except Exception:
+                continue
+    _MONEY_STRATEGY = None
+    logging.warning("money flow: هیچ استراتژی‌ای پاسخ نداد — ستون پول غیرفعال")
+    return None
+
+
+def fetch_money(code, latest_date):
+    if not _MONEY_STRATEGY:
+        return {}
+    data = _fetch_money_url(code, latest_date)
+    return data if data else {}
 
 
 def flow_score(fl, hist5):
@@ -725,6 +761,7 @@ def board_score(b):
     return clamp(0.7 * s + 0.3 * (1.0 if p >= 1.5 else 0.6 if p >= 1 else 0.2))
 
 
+# ===================== بنیادی =====================
 def fetch_info(code):
     try:
         data = get_json(INFO_URL.format(code), retries=2, timeout=20)
@@ -803,10 +840,9 @@ def analyze_stock(stock):
     rows = extract_list(data, ["closingPriceDaily", "closingPriceDailyList"])
     if not rows:
         raise Skip("no_history")
-    # استخراج آخرین تاریخ معامله برای fallback جریان پول حقیقی
-    last_date = max((int(num(r.get("dEven"))) for r in rows if num(r.get("dEven")) > 0), default=0)
-    money = fetch_money(stock["code"], last_date)
-    return analyze_core(stock, rows, money)
+    latest = max((int(num(r.get("dEven"))) for r in rows if num(r.get("dEven")) > 0), default=0)
+    money_raw = fetch_money(stock["code"], latest)
+    return analyze_core(stock, rows, money_raw)
 
 
 # ===================== ترکیب نهایی =====================
@@ -838,26 +874,30 @@ def finalize(results, info_cache, money_hist):
                  "board": board_score(r["board"]), "fund": r["fund"]["score"] if r["fund"] else None,
                  "rs": r["rs"]}
         den = sum(WEIGHTS[k] for k, v in parts.items() if v is not None)
-        r["score"] = round(100 * sum(WEIGHTS[k] * v for k, v in parts.items() if v is not None) / den)
+        r["score"] = round(100 * sum(WEIGHTS[k] * v for k, v in parts.items() if v is not None) / den) if den else 0
         r["coverage"] = sum(1 for v in parts.values() if v is not None)
         s = hot.get(r["sector"])
         f = r["f"]
         r["laggard"] = bool(s and f["ret20"] < s["ret20"] - 3 and f["close"] > f["ema50"]
                             and r["flow"] and r["flow"]["ratio"] > 0.1)
+
+    total = len(results)
+    flow_avail = sum(1 for r in results if r["flow"] is not None) / total if total else 0
+    board_avail = sum(1 for r in results if r["board"].get("valid")) / total if total else 0
+
+    # آستانهٔ پوشش تطبیقی — اگر ستون‌های کلیدی در دسترس نیستند، از سخت‌گیری بکاه
+    effective_min = MIN_COVERAGE
+    if flow_avail < 0.5 or board_avail < 0.5:
+        effective_min = 3
+    for r in results:
+        r["effective_min_cov"] = effective_min
         r["cat"] = categorize(r)
-    return sectors
+
+    return sectors, {"flow_avail": flow_avail, "board_avail": board_avail,
+                     "effective_min": effective_min}
 
 
 def categorize(r):
-    """
-    دسته‌بندی نهایی با شرایط سختگیرانه برای کاندید:
-      - الگوی معتبر
-      - امتیاز ≥ CANDIDATE_SCORE
-      - پوشش داده ≥ MIN_COVERAGE (۴ از ۵)
-      - ورود پول حقیقی (اگر موجود) غیرمنفی
-      - غیرزیان‌ده بنیادی
-      - نسبت ریسک/بازده واقعی به مقاومت نزدیک ≥ MIN_RR
-    """
     b, st, stock = r["board"], r["setup"], r["stock"]
     if b.get("queue_sell") or stock["limit_down"]:
         return "SELLQ"
@@ -866,7 +906,6 @@ def categorize(r):
     if st == "DOWN":
         return "DOWN"
 
-    # محاسبهٔ R/R واقعی به مقاومت نزدیک
     tp = r["plan"]
     rr = None
     if tp["resistance"] and tp["stop"] < tp["entry"]:
@@ -875,7 +914,7 @@ def categorize(r):
 
     flow_ok = r["flow"] is None or r["flow"]["ratio"] > -0.05
     loss = bool(r["fund"] and r["fund"]["flag"] == "زیانده")
-    coverage_ok = r["coverage"] >= MIN_COVERAGE
+    coverage_ok = r["coverage"] >= r.get("effective_min_cov", MIN_COVERAGE)
     rr_ok = rr is not None and rr >= MIN_RR
 
     if (st in ("BREAKOUT", "PULLBACK", "EARLY", "SQUEEZE")
@@ -883,11 +922,8 @@ def categorize(r):
             and flow_ok and not loss and coverage_ok and rr_ok):
         return "CAND"
 
-    # تفکیک HOT به تازه و کهنه
     if st == "HOT" and r["score"] >= 60:
-        if r["f"].get("rsi_days_ob", 0) <= 4:
-            return "HOT_NEW"
-        return "HOT_OLD"
+        return "HOT_NEW" if r["f"].get("rsi_days_ob", 0) <= 4 else "HOT_OLD"
 
     if r["score"] >= WATCH_SCORE and st != "NEUTRAL":
         return "WATCH"
@@ -952,9 +988,8 @@ def run_backtest(limit=250):
              f"نمونه‌ها: {len(samples)} | میانگین پایه همه‌ی روزها: ۱۰روزه {base10:+.1f}%", "", "به تفکیک امتیاز:"]
     lines += summarize(samples, score_bucket, ["<45", "45-55", "55-65", "65-75", "75+"])
     lines += ["", "به تفکیک الگو:"]
-    lines += summarize(samples, lambda s: s[1], ["BREAKOUT", "PULLBACK", "EARLY", "SQUEEZE", "TREND", "HOT", "NEUTRAL", "DOWN"])
-    lines += ["", "⚠️ فقط سهام امروز در بازار (سوگیری بقا)، همپوشانی نمونه‌ها، و فرض اجرای ورود در کلوز روز بعد؛",
-              "در صف خرید/فروش اجرا ممکن نیست. اگر امتیاز بالا از میانگین پایه بهتر نبود، وزن‌ها را اصلاح کنید."]
+    lines += summarize(samples, lambda s: s[1],
+                       ["BREAKOUT", "PULLBACK", "EARLY", "SQUEEZE", "TREND", "HOT", "NEUTRAL", "DOWN"])
     return "\n".join(lines)
 
 
@@ -991,8 +1026,8 @@ def warn_stale(data_date, market_active, now=None):
         return ""
     now = now or datetime.now(TZ)
     today = int(now.strftime("%Y%m%d"))
-    if data_date < today:
-        return f"⚠️ تاریخچه تا {jdate(data_date)} — امروز جلسه داشته ولی تاریخچه عقب‌تر است (CDN lag؟)"
+    if data_date < today and now.weekday() in TRADING_WEEKDAYS and now.hour >= 13:
+        return f"⚠️ تاریخچه تا {jdate(data_date)} — آخرین جلسه {jdate(today)} است (CDN lag)"
     return ""
 
 
@@ -1030,7 +1065,7 @@ def fmt_item(rank, r):
     if r["adj_recent"]:
         flags.append("⚠️ تعدیل قیمت اخیر")
     if r["coverage"] < MIN_COVERAGE:
-        flags.append(f"ℹ️ پوشش داده {r['coverage']}/۵")
+        flags.append(f"ℹ️ پوشش {r['coverage']}/۵")
     if flags:
         L.append(" | ".join(flags))
     return "\n".join(L)
@@ -1045,19 +1080,23 @@ def build_report(results, meta, sectors, self_test):
     for k in cats:
         cats[k].sort(key=lambda x: x["score"], reverse=True)
 
-    L = ["🧠 بورس‌یار v7.1 | فیلتر چندستونی", "━━━━━━━━━━━━━━━━━━",
+    L = ["🧠 بورس‌یار v7.2", "━━━━━━━━━━━━━━━━━━",
          f"📅 داده تا: {jdate(meta['data_date'])} | اجرا: {datetime.now(TZ):%H:%M}",
-         f"🔍 بازار {meta['market']} | واجد شرایط {meta['universe']} | تحلیل‌شده {len(results)} | "
+         f"🔍 بازار {meta['market']} | واجد {meta['universe']} | تحلیل {len(results)} | "
          f"کم‌نقد {meta.get('illiquid', 0)} | ناموفق {meta['failed']}",
          "پوشش: فنی ✅ | پول %d | تابلو %d | بنیادی %d" % (
              sum(1 for r in results if r["flow"]), sum(1 for r in results if r["board"].get("valid")),
              sum(1 for r in results if r["fund"])), "",
          f"🟢 کاندید {cnt['CAND']} | 🔥 قوی {cnt['HOT_NEW'] + cnt['HOT_OLD']} "
          f"(تازه {cnt['HOT_NEW']}) | 👀 تحت نظر {cnt['WATCH']}",
-         f"🚪 صف/سقف خرید {cnt['QUEUE']} | ⛔ صف فروش {cnt['SELLQ']} | 🔻 نزولی {cnt['DOWN']} | ⚪ بقیه {cnt['OTHER']}"]
+         f"🚪 صف خرید {cnt['QUEUE']} | ⛔ صف فروش {cnt['SELLQ']} | 🔻 نزولی {cnt['DOWN']} | ⚪ بقیه {cnt['OTHER']}"]
 
     if not meta.get("active", True):
-        L.insert(4, "ℹ️ بازار بسته است؛ تحلیل روی آخرین جلسه‌ی معاملاتی است.")
+        L.insert(4, "ℹ️ بازار بسته؛ تحلیل روی آخرین جلسهٔ معاملاتی.")
+    if not _MONEY_STRATEGY:
+        L.insert(4, "ℹ️ ستون پول حقیقی در دسترس نیست — وزن سایر ستون‌ها نرمال شد.")
+    if meta.get("effective_min", MIN_COVERAGE) < MIN_COVERAGE:
+        L.insert(4, f"ℹ️ آستانهٔ پوشش به {meta['effective_min']} کاهش یافت.")
     stale = warn_stale(meta["data_date"], meta.get("active", True))
     if stale:
         L.insert(4, stale)
@@ -1066,11 +1105,10 @@ def build_report(results, meta, sectors, self_test):
     L.append("━━━━━━━━━━━━━━━━━━")
 
     if cats.get("CAND"):
-        L.append("🏆 کاندیدها (با شرط ورود برای فردا):\n")
+        L.append("🏆 کاندیدها (با شرط ورود):\n")
         L += [fmt_item(i, r) + "\n" + "─" * 14 for i, r in enumerate(cats["CAND"][:8], 1)]
     else:
-        L.append("🔍 امروز کاندید معتبری پیدا نشد؛ این هم یک نتیجه است.")
-        # Top WATCH به‌عنوان گزینه‌ی نزدیک
+        L.append("🔍 کاندید معتبر امروز صفر است.")
         near = [r for r in cats.get("WATCH", []) if r.get("rr") and r["rr"] >= 1.0][:5]
         if near:
             L.append("\n👀 نزدیک‌ترین‌ها (تأیید کامل ندارند):")
@@ -1091,38 +1129,74 @@ def build_report(results, meta, sectors, self_test):
     if lag:
         L.append("\n🐢 جامانده‌ها: " + "، ".join(r["symbol"] for r in lag))
     if cats.get("QUEUE"):
-        L.append("\n🚪 صف/سقف خرید (قابل خرید نیست): " + "، ".join(r["symbol"] for r in cats["QUEUE"][:10]))
+        L.append("\n🚪 صف/سقف خرید: " + "، ".join(r["symbol"] for r in cats["QUEUE"][:10]))
     if self_test:
-        L += ["\n🧪 خودآزمایی زنده:"] + self_test
-    L += ["━━━━━━━━━━━━━━━━━━", f"⏱ {meta['elapsed']:.0f} ثانیه | ابزار غربالگری است، نه توصیه خرید."]
+        L += ["\n🧪 خودآزمایی:"] + self_test
+    L += ["━━━━━━━━━━━━━━━━━━", f"⏱ {meta['elapsed']:.0f} ثانیه"]
     return "\n".join(L)
 
 
-# ===================== اجرا =====================
+# ===================== عیب‌یابی =====================
 def debug_fields():
     rows = fetch_market(board=True)
-    print("market rows:", len(rows))
+    print(f"market rows: {len(rows)}")
     if not rows:
-        print("پاسخ مارکت‌واچ خالی است.")
         return
     r = rows[0]
     print("market keys:", sorted(r.keys()))
     bl = next((x.get("blDs") for x in rows if x.get("blDs")), None)
-    print("blDs sample:", bl[:1] if bl else "خالی (بازار بسته؟)")
+    print("blDs:", bl[:1] if bl else "خالی")
+
     code = get_text(r, ["insCode"])
     h = extract_list(get_json(HISTORY_URL.format(code)), ["closingPriceDaily", "closingPriceDailyList"])
     print("history keys:", sorted(h[-1].keys()) if h else "خالی")
     print("info keys:", sorted((get_json(INFO_URL.format(code)).get("instrumentInfo") or {}).keys()))
 
-    print("\n--- money flow ---")
-    today = _try_money(code, 0)
-    print("money(today):", "خالی" if not today else sorted(today.keys()))
-    if h:
-        last = int(num(h[-1].get("dEven")))
-        m_last = _try_money(code, last)
-        print(f"money({last}):", "خالی" if not m_last else sorted(m_last.keys()))
+    print("\n" + "=" * 60)
+    print("پول حقیقی — تشخیص استراتژی:")
+    equity = [x for x in rows if isinstance(x, dict) and is_equity(
+        x, fa(get_text(x, ["lVal18AFC"])), fa(get_text(x, ["lVal30"])))]
+    top3 = sorted(equity, key=lambda x: num(x.get("qTotCap")), reverse=True)[:3]
+
+    samples = []
+    for row in top3:
+        c = get_text(row, ["insCode"])
+        sym = fa(get_text(row, ["lVal18AFC"]))
+        try:
+            hh = extract_list(get_json(HISTORY_URL.format(c)),
+                              ["closingPriceDaily", "closingPriceDailyList"])
+            latest = max((int(num(x.get("dEven"))) for x in hh if num(x.get("dEven")) > 0), default=0) if hh else 0
+            samples.append((c, latest))
+            print(f"  {sym}: code={c}, latest={latest}, history={len(hh)}")
+        except Exception as e:
+            print(f"  {sym}: history error: {e}")
+
+    if not samples:
+        print("نمونه‌ای برای تشخیص پیدا نشد.")
+        return
+
+    print("\nتست همهٔ URLها روی نمونه اول:")
+    c0, latest0 = samples[0]
+    for s_name, template in MONEY_URL_TEMPLATES.items():
+        url = template.format(code=c0, latest=latest0)
+        try:
+            raw = get_json(url, retries=1, timeout=8)
+            parsed = _parse_client_type(raw)
+            if parsed:
+                print(f"  [{s_name}] ✅ keys: {sorted(parsed.keys())[:8]}")
+                fm = flow_metrics(parsed, 1000)
+                print(f"           flow_metrics: {fm}")
+            else:
+                print(f"  [{s_name}] ⚠️ پاسخ ۲۰۰ ولی clientType خالی")
+        except Exception as e:
+            print(f"  [{s_name}] ❌ {type(e).__name__}: {str(e)[:80]}")
+
+    print("\nاجرای detect_money_strategy:")
+    detected = detect_money_strategy(samples)
+    print(f"  نتیجه: {detected or 'هیچ استراتژی‌ای کار نکرد'}")
 
 
+# ===================== اجرا =====================
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry", action="store_true")
@@ -1132,45 +1206,106 @@ def main():
     t0 = time.time()
 
     if args.fields:
-        return debug_fields()
-    if args.backtest:
-        text = run_backtest()
-        print(text)
-        return None if args.dry else send_bale(text)
+        try:
+            debug_fields()
+        except Exception as exc:
+            print(f"خطا در عیب‌یابی: {exc}")
+        return
 
-    market = fetch_market(board=True)
+    if args.backtest:
+        try:
+            text = run_backtest()
+            print(text)
+            if not args.dry:
+                send_bale(text)
+        except Exception as exc:
+            logging.error("backtest error: %s", exc)
+        return
+
+    try:
+        market = fetch_market(board=True)
+    except Exception as exc:
+        logging.error("market fetch: %s", exc)
+        market = []
+
     if not market:
-        send_bale("❌ پاسخ بازار TSETMC خالی است.")
-        raise RuntimeError("empty market")
+        msg = "❌ پاسخ بازار TSETMC خالی است."
+        logging.error(msg)
+        if not args.dry:
+            send_bale(msg)
+        sys.exit(1)
+
     stats = {}
-    universe = build_universe(market, stats)
+    try:
+        universe = build_universe(market, stats)
+    except Exception as exc:
+        logging.error("universe: %s", exc)
+        universe = []
+
     logging.info("UNIVERSE: %s", stats)
     scan = universe[:MAX_SCAN if stats.get("market_active") else MAX_SCAN_CLOSED]
     if not scan:
         diag = json.dumps(stats, ensure_ascii=False)
         if not args.dry:
             send_bale("⚠️ هیچ سهمی از فیلتر عبور نکرد.\n" + diag)
-        raise RuntimeError("no stocks: " + diag)
+        logging.error("no stocks: %s", diag)
+        sys.exit(1)
 
+    # تشخیص استراتژی پول حقیقی (یک‌بار با ۳ سهم نقدشونده)
+    detection_samples = []
+    for stock in scan[:3]:
+        try:
+            data = get_json(HISTORY_URL.format(stock["code"]), retries=1, timeout=10)
+            h = extract_list(data, ["closingPriceDaily", "closingPriceDailyList"])
+            if h:
+                latest = max((int(num(r.get("dEven"))) for r in h if num(r.get("dEven")) > 0), default=0)
+                if latest:
+                    detection_samples.append((stock["code"], latest))
+        except Exception:
+            continue
+    if detection_samples:
+        try:
+            detect_money_strategy(detection_samples)
+        except Exception as exc:
+            logging.warning("money detection error: %s", exc)
+    else:
+        logging.warning("money flow: نمونه‌ای برای تشخیص پیدا نشد")
+
+    # اسکن موازی
     results, fails = [], {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futs = [ex.submit(analyze_stock, s) for s in scan]
-        for fu in concurrent.futures.as_completed(futs):
-            try:
-                results.append(fu.result())
-            except Skip as e:
-                fails[e.reason] = fails.get(e.reason, 0) + 1
-            except Exception as e:
-                logging.warning("analysis: %s", e)
-                fails["error"] = fails.get("error", 0) + 1
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+            futs = [ex.submit(analyze_stock, s) for s in scan]
+            for fu in concurrent.futures.as_completed(futs):
+                try:
+                    results.append(fu.result())
+                except Skip as e:
+                    fails[e.reason] = fails.get(e.reason, 0) + 1
+                except Exception as e:
+                    logging.warning("analysis: %s", e)
+                    fails["error"] = fails.get("error", 0) + 1
+    except Exception as exc:
+        logging.error("executor error: %s", exc)
+
     if not results:
-        send_bale("⚠️ هیچ نمادی تحلیل نشد.")
-        raise RuntimeError("no results")
+        msg = "⚠️ هیچ نمادی تحلیل نشد."
+        logging.error(msg)
+        if not args.dry:
+            send_bale(msg)
+        sys.exit(1)
 
     info_cache = load_state("info_cache.json", {})
-    refresh_info([r["code"] for r in results], info_cache)
+    try:
+        refresh_info([r["code"] for r in results], info_cache)
+    except Exception as exc:
+        logging.warning("info refresh: %s", exc)
+
     money_hist = load_state("money_hist.json", {})
-    sectors = finalize(results, info_cache, money_hist)
+    try:
+        sectors, diag = finalize(results, info_cache, money_hist)
+    except Exception as exc:
+        logging.error("finalize error: %s", exc)
+        sectors, diag = [], {"flow_avail": 0, "board_avail": 0, "effective_min": MIN_COVERAGE}
 
     data_date = max(r["data_date"] for r in results)
     for r in results:
@@ -1179,18 +1314,31 @@ def main():
             if not hist or hist[-1][0] != data_date:
                 hist.append([data_date, round(r["flow"]["ratio"], 4)])
             money_hist[r["code"]] = hist[-20:]
-    self_test = log_and_evaluate_signals(results, data_date)
+
+    try:
+        self_test = log_and_evaluate_signals(results, data_date)
+    except Exception as exc:
+        logging.warning("signal log: %s", exc)
+        self_test = []
+
     save_state("money_hist.json", money_hist)
     save_state("info_cache.json", info_cache)
 
     meta = {"data_date": data_date, "market": len(market), "universe": len(universe),
             "failed": sum(v for k, v in fails.items() if k != "illiquid"),
             "illiquid": fails.get("illiquid", 0), "active": stats.get("market_active", True),
+            "effective_min": diag.get("effective_min", MIN_COVERAGE),
             "elapsed": time.time() - t0}
-    text = build_report(results, meta, sectors, self_test)
+
+    try:
+        text = build_report(results, meta, sectors, self_test)
+    except Exception as exc:
+        logging.error("report build: %s", exc)
+        text = f"⚠️ خطا در ساخت گزارش: {exc}"
+
     print(text)
     if not args.dry and not send_bale(text):
-        raise RuntimeError("BALE SEND FAILED")
+        logging.error("BALE SEND FAILED")
 
 
 if __name__ == "__main__":
