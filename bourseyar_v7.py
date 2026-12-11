@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-BourseYar v7 - فیلتر چندستونی بازار ایران
+BourseYar v7.1 - فیلتر چندستونی بازار ایران
 
 ستون‌ها (امتیاز هر ستون ۰ تا ۱، وزن‌ها در WEIGHTS):
   فنی        : روند، مومنتوم، حجم، ساختار قیمت (روی قیمت تعدیل‌شده)
@@ -11,15 +11,22 @@ BourseYar v7 - فیلتر چندستونی بازار ایران
 
 ستونی که داده‌اش در دسترس نباشد از میانگین وزنی حذف می‌شود (صفر حساب نمی‌شود).
 
+کاندید بودن مستلزم:
+  * امتیاز ≥ CANDIDATE_SCORE
+  * الگوی معتبر (BREAKOUT/PULLBACK/EARLY/SQUEEZE)
+  * نسبت ریسک/بازده واقعی به مقاومت ≥ MIN_RR
+  * پوشش داده ≥ MIN_COVERAGE (۴ از ۵)
+  * ورود پول حقیقی مثبت و عدم زیان‌دهی بنیادی
+
 خودآزمایی:
   --backtest : امتیاز فنی را روی تاریخچه می‌سنجد (بازده ۵/۱۰/۲۰ روز بعد، بدون نگاه به آینده)
   خودکار     : سیگنال‌های قبلی ثبت می‌شوند و در اجراهای بعدی عملکردشان گزارش می‌شود
 
 اجرا:
-  python bourseyar_v7.py            اسکن و ارسال به بله
-  python bourseyar_v7.py --dry      اسکن و چاپ در ترمینال
-  python bourseyar_v7.py --backtest
-  python bourseyar_v7.py --fields   چاپ نام فیلدهای واقعی API (برای عیب‌یابی)
+  python bourseyar_v7_1.py            اسکن و ارسال به بله
+  python bourseyar_v7_1.py --dry      اسکن و چاپ در ترمینال
+  python bourseyar_v7_1.py --backtest
+  python bourseyar_v7_1.py --fields   چاپ نام فیلدهای واقعی API (برای عیب‌یابی)
 
 ابزار غربالگری است، نه توصیه خرید.
 """
@@ -51,22 +58,24 @@ STATE_DIR = os.getenv("STATE_DIR", "state")
 BASE_URL = "https://cdn.tsetmc.com/api"
 MARKET_URL = BASE_URL + "/ClosingPrice/GetMarketWatch"
 HISTORY_URL = BASE_URL + "/ClosingPrice/GetClosingPriceDailyList/{}/0"
-MONEY_URL = BASE_URL + "/ClientType/GetClientType/{}/1/0"
+MONEY_URL = BASE_URL + "/ClientType/GetClientType/{}/1/{}"   # {code}/{type}/{date}
 INFO_URL = BASE_URL + "/Instrument/GetInstrumentInfo/{}"
 
 TZ = ZoneInfo("Asia/Tehran")
 TRADING_WEEKDAYS = {5, 6, 0, 1, 2}      # شنبه تا چهارشنبه (Monday=0)
 ALLOWED_FLOWS = {1, 2, 4}               # بورس، فرابورس، پایه
 MAX_WORKERS = 8
-MAX_SCAN = 700                          # سقف نماد وقتی بازار باز است (به ترتیب ارزش معاملات)
-MAX_SCAN_CLOSED = 1300                  # سقف نماد وقتی بازار بسته است (فیلدهای امروز صفرند)
+MAX_SCAN = 700
+MAX_SCAN_CLOSED = 1300
 MIN_HISTORY = 120
-MIN_VALUE_RIAL = 3e10                   # حداقل ارزش معاملات روز: ۳ میلیارد تومان
+MIN_VALUE_RIAL = 3e10
 MIN_TRADES = 30
 
 WEIGHTS = {"tech": 30, "flow": 25, "board": 10, "fund": 15, "rs": 20}
 CANDIDATE_SCORE = 68
 WATCH_SCORE = 55
+MIN_COVERAGE = 4          # از ۵ ستون — برای کاندید اجباری
+MIN_RR = 1.2              # حداقل نسبت ریسک/بازده واقعی به مقاومت
 HORIZONS = (5, 10, 20)
 
 SETUP_FA = {
@@ -96,7 +105,6 @@ class Skip(Exception):
 
 # ===================== ابزارها =====================
 def fa(s):
-    """نرمال‌سازی حروف عربی (ي/ك) به فارسی."""
     return (str(s or "").replace("ي", "ی").replace("ك", "ک")
             .replace("\u200c", " ").replace("\u200f", "").strip())
 
@@ -175,7 +183,6 @@ def gregorian_to_jalali(gy, gm, gd):
 
 
 def jdate(d):
-    """۲۰۲۶۱۲۰۹ -> 1405/09/18"""
     try:
         d = int(d)
         jy, jm, jd = gregorian_to_jalali(d // 10000, d // 100 % 100, d % 100)
@@ -291,14 +298,13 @@ def is_equity(row, sym, name):
         return False
     isin = get_text(row, ["cIsin"]).upper()
     if isin:
-        return isin.startswith("IRO1")          # سهام عادی
+        return isin.startswith("IRO1")
     if any(w in text for w in WEAK_EXCLUDE):
         return False
     return not (sym[-1:].isdigit() and sym[-1:] != "0")
 
 
 def parse_board(row):
-    """تابلوخوانی از ۵ ردیف بهترین سفارش‌ها (blDs). بعد از بسته شدن بازار معمولاً خالی است."""
     bl = row.get("blDs")
     out = {"valid": False}
     if not isinstance(bl, list) or not bl:
@@ -317,8 +323,6 @@ def parse_board(row):
 
 
 def build_universe(rows, stats=None):
-    """فهرست سهام قابل اسکن. اگر بازار بسته باشد (تعطیلی/پنجشنبه) فیلدهای امروز مثل zTotTran و
-    qTotCap صفرند؛ در این حالت فیلتر نقدشوندگی از روی تاریخچه انجام می‌شود، نه از روی مارکت‌واچ."""
     st = stats if stats is not None else {}
     for k in ("total", "no_code", "bad_flow", "not_equity", "no_price", "illiquid"):
         st[k] = 0
@@ -341,7 +345,7 @@ def build_universe(rows, stats=None):
             st["not_equity"] += 1
             continue
         price = first_pos(r, ["pDrCotVal", "pClosing", "priceYesterday"])
-        if price <= 0:                      # بازار بسته: قیمت مارکت‌واچ صفر است؛ قیمت از تاریخچه خوانده می‌شود
+        if price <= 0:
             st["no_price"] += 1
         last = max(price, num(r.get("pClosing")))
         upper, lower = num(r.get("psGelStaMax")), num(r.get("psGelStaMin"))
@@ -369,7 +373,6 @@ def build_universe(rows, stats=None):
 
 # ===================== کندل‌ها و تعدیل قیمت =====================
 def best_close_key(rows):
-    """تشخیص فیلد قیمت پایانی: همانی که با priceYesterday روز بعد می‌خواند."""
     best, best_hits = "pDrCotVal", -1
     for k in ("pDrCotVal", "pClosing"):
         hits = 0
@@ -383,7 +386,6 @@ def best_close_key(rows):
 
 
 def adjust_factors(c, y):
-    """ضریب تعدیل برای افزایش سرمایه و سود نقدی (از روی priceYesterday)."""
     n = len(c)
     cum, f_cum, events = [1.0] * n, 1.0, []
     for i in range(n - 1, -1, -1):
@@ -393,7 +395,7 @@ def adjust_factors(c, y):
             if abs(f - 1) > 0.005 and 0.2 < f < 5:
                 f_cum *= f
                 events.append(i)
-    if len(events) > n * 0.1:              # معنای فیلدها نمی‌خواند؛ تعدیل نکن
+    if len(events) > n * 0.1:
         return [1.0] * n, []
     return cum, events
 
@@ -421,8 +423,6 @@ def candles_from_rows(rows, market=None, now=None):
     if len(c) < MIN_HISTORY:
         raise Skip("invalid_ohlc")
 
-    # کندل زنده: فقط وقتی امروز روز معاملاتی است و داده بازار با آخرین کندل تاریخچه فرق دارد
-    # (در تعطیلی/پنجشنبه هیچ کندلی اضافه نمی‌شود)
     now = now or datetime.now(TZ)
     today = int(now.strftime("%Y%m%d"))
     lc = (num(market["row"].get(key)) or market["price"]) if market else 0.0
@@ -451,7 +451,7 @@ def candles_from_rows(rows, market=None, now=None):
     }
 
 
-# ===================== اندیکاتورها (سری کامل، علّی) =====================
+# ===================== اندیکاتورها =====================
 def ema_full(v, p):
     out = [None] * len(v)
     if len(v) < p:
@@ -576,6 +576,15 @@ def snapshot(S, i):
     while i - age >= 0 and S["trend"][i - age] == S["trend"][i]:
         age += 1
     high20 = max(h[i - 20:i])
+
+    # مدت حضور متوالی RSI بالای ۷۰ (برای تفکیک HOT تازه از کهنه)
+    rsi_days_ob = 0
+    for k in range(i, max(-1, i - 20), -1):
+        if S["rsi"][k] is not None and S["rsi"][k] > 70:
+            rsi_days_ob += 1
+        else:
+            break
+
     return {
         "close": c[i], "ema20": S["ema20"][i], "ema50": S["ema50"][i],
         "ema50_up": S["ema50"][i] > S["ema50"][i - 5],
@@ -585,6 +594,7 @@ def snapshot(S, i):
         "st_age": age, "bw_pct": sum(1 for x in bw_hist if x <= S["bw"][i]) / len(bw_hist),
         "obv_up": S["obv"][i] > S["obv_ema"][i], "ret20": pct(c[i], c[i - 20]),
         "ret60": pct(c[i], c[i - 60]), "low10": min(l[i - 9:i + 1]),
+        "rsi_days_ob": rsi_days_ob,
     }
 
 
@@ -592,7 +602,7 @@ def tech_score(f):
     c = f["close"]
     trend = (0.30 * (c > f["ema20"]) + 0.25 * (f["ema20"] > f["ema50"])
              + 0.30 * (f["trend"] == 1) + 0.15 * f["ema50_up"])
-    if pct(c, f["ema20"]) > 15:                      # کشیده‌شدن بیش از حد از EMA20
+    if pct(c, f["ema20"]) > 15:
         trend *= 0.8
     r = f["rsi"]
     rsi_s = (1.0 if 50 <= r <= 68 else 0.55 if 68 < r <= 76 else 0.35 if r > 76
@@ -631,7 +641,6 @@ def classify_setup(f, flow_ratio=None):
 
 
 def trade_plan(S, i, f, setup):
-    """حد ضرر مبتنی بر ATR و حمایت؛ مقاومت واقعی جدا از هدف ۲R/۳R (محاسباتی) نشان داده می‌شود."""
     entry, atr = f["close"], f["atr"]
     min_risk = 1.2 * atr
     max_risk = max(min_risk, min(0.08 * entry, 3.0 * atr))
@@ -652,16 +661,33 @@ def trade_plan(S, i, f, setup):
 
 
 # ===================== ستون‌های پول، تابلو، بنیادی =====================
-def fetch_money(code):
+def _try_money(code, date):
+    """تلاش برای دریافت جریان پول حقیقی در تاریخ مشخص (0=امروز)."""
     try:
-        data = get_json(MONEY_URL.format(code), retries=2, timeout=20)
+        data = get_json(MONEY_URL.format(code, date), retries=1, timeout=15)
         r = data.get("clientType")
         if isinstance(r, list):
-            return r[-1] if r else {}
-        if isinstance(r, dict):
+            return r[-1] if r else None
+        if isinstance(r, dict) and r:
             return r
     except Exception:
         pass
+    return None
+
+
+def fetch_money(code, last_date=0):
+    """
+    ابتدا امروز؛ اگر خالی بود (بازار بسته، تعطیلی، یا هنوز آپدیت نشده)،
+    تاریخ آخرین معامله‌ی تاریخچه را امتحان کن. این رفع‌کننده‌ی اصلی باگ
+    «پول 0» در تعطیلی و CDN lag است.
+    """
+    out = _try_money(code, 0)
+    if out:
+        return out
+    if last_date:
+        out = _try_money(code, last_date)
+        if out:
+            return out
     return {}
 
 
@@ -708,7 +734,7 @@ def fetch_info(code):
     eps = info.get("eps") or {}
     sec = info.get("sector") or {}
     try:
-        days = 5 + int(code[-2:]) % 5                # پراکندگی انقضا تا همه‌چیز یک‌جا منقضی نشود
+        days = 5 + int(code[-2:]) % 5
     except ValueError:
         days = 7
     return {"ts": time.time(), "ttl": days * 86400, "sector": fa(sec.get("lSecVal")) or "نامشخص",
@@ -752,7 +778,7 @@ def fund_metrics(ent, price):
 # ===================== تحلیل یک نماد =====================
 def analyze_core(stock, rows, money_raw):
     cd = candles_from_rows(rows, stock)
-    price = cd["c"][-1]                      # برای کندل آخر، قیمت تعدیل‌شده با قیمت خام برابر است
+    price = cd["c"][-1]
     turnover = median(c * v for c, v in zip(cd["c"][-20:], cd["v"][-20:]))
     if turnover < MIN_VALUE_RIAL:
         raise Skip("illiquid")
@@ -775,7 +801,12 @@ def analyze_stock(stock):
     except Exception as exc:
         raise Skip("api_error") from exc
     rows = extract_list(data, ["closingPriceDaily", "closingPriceDailyList"])
-    return analyze_core(stock, rows, fetch_money(stock["code"]))
+    if not rows:
+        raise Skip("no_history")
+    # استخراج آخرین تاریخ معامله برای fallback جریان پول حقیقی
+    last_date = max((int(num(r.get("dEven"))) for r in rows if num(r.get("dEven")) > 0), default=0)
+    money = fetch_money(stock["code"], last_date)
+    return analyze_core(stock, rows, money)
 
 
 # ===================== ترکیب نهایی =====================
@@ -818,6 +849,15 @@ def finalize(results, info_cache, money_hist):
 
 
 def categorize(r):
+    """
+    دسته‌بندی نهایی با شرایط سختگیرانه برای کاندید:
+      - الگوی معتبر
+      - امتیاز ≥ CANDIDATE_SCORE
+      - پوشش داده ≥ MIN_COVERAGE (۴ از ۵)
+      - ورود پول حقیقی (اگر موجود) غیرمنفی
+      - غیرزیان‌ده بنیادی
+      - نسبت ریسک/بازده واقعی به مقاومت نزدیک ≥ MIN_RR
+    """
     b, st, stock = r["board"], r["setup"], r["stock"]
     if b.get("queue_sell") or stock["limit_down"]:
         return "SELLQ"
@@ -825,13 +865,30 @@ def categorize(r):
         return "QUEUE"
     if st == "DOWN":
         return "DOWN"
+
+    # محاسبهٔ R/R واقعی به مقاومت نزدیک
+    tp = r["plan"]
+    rr = None
+    if tp["resistance"] and tp["stop"] < tp["entry"]:
+        rr = (tp["resistance"] - tp["entry"]) / (tp["entry"] - tp["stop"])
+        r["rr"] = round(rr, 2)
+
     flow_ok = r["flow"] is None or r["flow"]["ratio"] > -0.05
     loss = bool(r["fund"] and r["fund"]["flag"] == "زیانده")
-    if st in ("BREAKOUT", "PULLBACK", "EARLY", "SQUEEZE") and r["score"] >= CANDIDATE_SCORE \
-            and flow_ok and not loss:
+    coverage_ok = r["coverage"] >= MIN_COVERAGE
+    rr_ok = rr is not None and rr >= MIN_RR
+
+    if (st in ("BREAKOUT", "PULLBACK", "EARLY", "SQUEEZE")
+            and r["score"] >= CANDIDATE_SCORE
+            and flow_ok and not loss and coverage_ok and rr_ok):
         return "CAND"
+
+    # تفکیک HOT به تازه و کهنه
     if st == "HOT" and r["score"] >= 60:
-        return "HOT"
+        if r["f"].get("rsi_days_ob", 0) <= 4:
+            return "HOT_NEW"
+        return "HOT_OLD"
+
     if r["score"] >= WATCH_SCORE and st != "NEUTRAL":
         return "WATCH"
     return "OTHER"
@@ -839,7 +896,6 @@ def categorize(r):
 
 # ===================== خودآزمایی =====================
 def backtest_samples(cd, step=3):
-    """امتیاز فنی در روز i؛ ورود کلوز روز بعد (محافظه‌کارانه)؛ بازده h روز بعد از ورود."""
     S = compute_series(cd["c"], cd["h"], cd["l"], cd["v"])
     c, out, mh = cd["c"], [], max(HORIZONS)
     for i in range(MIN_HISTORY, len(c) - mh - 1, step):
@@ -930,6 +986,16 @@ def log_and_evaluate_signals(results, data_date):
 
 
 # ===================== گزارش =====================
+def warn_stale(data_date, market_active, now=None):
+    if not market_active:
+        return ""
+    now = now or datetime.now(TZ)
+    today = int(now.strftime("%Y%m%d"))
+    if data_date < today:
+        return f"⚠️ تاریخچه تا {jdate(data_date)} — امروز جلسه داشته ولی تاریخچه عقب‌تر است (CDN lag؟)"
+    return ""
+
+
 def fmt_item(rank, r):
     f, fl, b, fu, tp = r["f"], r["flow"], r["board"], r["fund"], r["plan"]
     L = [f"🔹 {rank}. {r['symbol']} | {r['sector']} | {r['score']}/100 | {SETUP_FA[r['setup']]}"]
@@ -955,13 +1021,15 @@ def fmt_item(rank, r):
         L.append("🎯 " + tp["trigger"])
     s = f"🛑 {tp['stop']:,.0f} (-{tp['risk_pct']:.1f}%)"
     s += f" | مقاومت {tp['resistance']:,.0f}" if tp["resistance"] else " | بدون مقاومت ۱۲۰روزه"
+    if r.get("rr") is not None:
+        s += f" | R/R {r['rr']:.1f}"
     L.append(s + f" | ۲R {tp['t2']:,.0f}")
     flags = []
     if r["laggard"]:
         flags.append("🐢 جامانده در صنعت داغ")
     if r["adj_recent"]:
         flags.append("⚠️ تعدیل قیمت اخیر")
-    if r["coverage"] < 4:
+    if r["coverage"] < MIN_COVERAGE:
         flags.append(f"ℹ️ پوشش داده {r['coverage']}/۵")
     if flags:
         L.append(" | ".join(flags))
@@ -972,31 +1040,53 @@ def build_report(results, meta, sectors, self_test):
     cats = {}
     for r in results:
         cats.setdefault(r["cat"], []).append(r)
-    cnt = {k: len(cats.get(k, [])) for k in ("CAND", "HOT", "WATCH", "QUEUE", "SELLQ", "DOWN", "OTHER")}
+    cnt = {k: len(cats.get(k, [])) for k in
+           ("CAND", "HOT_NEW", "HOT_OLD", "WATCH", "QUEUE", "SELLQ", "DOWN", "OTHER")}
     for k in cats:
         cats[k].sort(key=lambda x: x["score"], reverse=True)
-    L = ["🧠 بورس‌یار v7 | فیلتر چندستونی", "━━━━━━━━━━━━━━━━━━",
+
+    L = ["🧠 بورس‌یار v7.1 | فیلتر چندستونی", "━━━━━━━━━━━━━━━━━━",
          f"📅 داده تا: {jdate(meta['data_date'])} | اجرا: {datetime.now(TZ):%H:%M}",
          f"🔍 بازار {meta['market']} | واجد شرایط {meta['universe']} | تحلیل‌شده {len(results)} | "
          f"کم‌نقد {meta.get('illiquid', 0)} | ناموفق {meta['failed']}",
          "پوشش: فنی ✅ | پول %d | تابلو %d | بنیادی %d" % (
              sum(1 for r in results if r["flow"]), sum(1 for r in results if r["board"].get("valid")),
              sum(1 for r in results if r["fund"])), "",
-         f"🟢 کاندید {cnt['CAND']} | 🔥 قوی-اشباع {cnt['HOT']} | 👀 تحت نظر {cnt['WATCH']}",
+         f"🟢 کاندید {cnt['CAND']} | 🔥 قوی {cnt['HOT_NEW'] + cnt['HOT_OLD']} "
+         f"(تازه {cnt['HOT_NEW']}) | 👀 تحت نظر {cnt['WATCH']}",
          f"🚪 صف/سقف خرید {cnt['QUEUE']} | ⛔ صف فروش {cnt['SELLQ']} | 🔻 نزولی {cnt['DOWN']} | ⚪ بقیه {cnt['OTHER']}"]
+
     if not meta.get("active", True):
         L.insert(4, "ℹ️ بازار بسته است؛ تحلیل روی آخرین جلسه‌ی معاملاتی است.")
+    stale = warn_stale(meta["data_date"], meta.get("active", True))
+    if stale:
+        L.insert(4, stale)
     if sectors:
         L.append("🏭 صنایع داغ: " + " | ".join(f"{s['name']} ({s['ret20']:+.0f}%)" for s in sectors[:3]))
     L.append("━━━━━━━━━━━━━━━━━━")
+
     if cats.get("CAND"):
         L.append("🏆 کاندیدها (با شرط ورود برای فردا):\n")
         L += [fmt_item(i, r) + "\n" + "─" * 14 for i, r in enumerate(cats["CAND"][:8], 1)]
     else:
         L.append("🔍 امروز کاندید معتبری پیدا نشد؛ این هم یک نتیجه است.")
-    if cats.get("HOT"):
-        L.append("\n🔥 قوی ولی اشباع (فقط پولبک):")
-        L += ["• %s %d/100 RSI %.0f" % (r["symbol"], r["score"], r["f"]["rsi"]) for r in cats["HOT"][:6]]
+        # Top WATCH به‌عنوان گزینه‌ی نزدیک
+        near = [r for r in cats.get("WATCH", []) if r.get("rr") and r["rr"] >= 1.0][:5]
+        if near:
+            L.append("\n👀 نزدیک‌ترین‌ها (تأیید کامل ندارند):")
+            for r in near:
+                L.append(f"• {r['symbol']} {r['score']}/100 · {SETUP_FA[r['setup']]} · "
+                         f"R/R {r['rr']:.1f} · پوشش {r['coverage']}/۵")
+
+    if cats.get("HOT_NEW") or cats.get("HOT_OLD"):
+        L.append("\n🔥 قوی (فقط پولبک):")
+        for r in cats.get("HOT_NEW", [])[:6]:
+            L.append(f"• 🆕 {r['symbol']} {r['score']}/100 RSI {r['f']['rsi']:.0f} "
+                     f"(اشباع {r['f']['rsi_days_ob']} روز)")
+        for r in cats.get("HOT_OLD", [])[:4]:
+            L.append(f"• 💤 {r['symbol']} {r['score']}/100 RSI {r['f']['rsi']:.0f} "
+                     f"(اشباع {r['f']['rsi_days_ob']} روز)")
+
     lag = [r for r in results if r["laggard"] and r["cat"] in ("CAND", "WATCH")][:5]
     if lag:
         L.append("\n🐢 جامانده‌ها: " + "، ".join(r["symbol"] for r in lag))
@@ -1012,15 +1102,25 @@ def build_report(results, meta, sectors, self_test):
 def debug_fields():
     rows = fetch_market(board=True)
     print("market rows:", len(rows))
-    if rows:
-        r = rows[0]
-        print("market keys:", sorted(r.keys()))
-        bl = next((x.get("blDs") for x in rows if x.get("blDs")), None)
-        print("blDs sample:", bl[:1] if bl else "خالی (بازار بسته؟)")
-        code = get_text(r, ["insCode"])
-        h = extract_list(get_json(HISTORY_URL.format(code)), ["closingPriceDaily", "closingPriceDailyList"])
-        print("history keys:", sorted(h[-1].keys()) if h else "خالی")
-        print("info keys:", sorted((get_json(INFO_URL.format(code)).get("instrumentInfo") or {}).keys()))
+    if not rows:
+        print("پاسخ مارکت‌واچ خالی است.")
+        return
+    r = rows[0]
+    print("market keys:", sorted(r.keys()))
+    bl = next((x.get("blDs") for x in rows if x.get("blDs")), None)
+    print("blDs sample:", bl[:1] if bl else "خالی (بازار بسته؟)")
+    code = get_text(r, ["insCode"])
+    h = extract_list(get_json(HISTORY_URL.format(code)), ["closingPriceDaily", "closingPriceDailyList"])
+    print("history keys:", sorted(h[-1].keys()) if h else "خالی")
+    print("info keys:", sorted((get_json(INFO_URL.format(code)).get("instrumentInfo") or {}).keys()))
+
+    print("\n--- money flow ---")
+    today = _try_money(code, 0)
+    print("money(today):", "خالی" if not today else sorted(today.keys()))
+    if h:
+        last = int(num(h[-1].get("dEven")))
+        m_last = _try_money(code, last)
+        print(f"money({last}):", "خالی" if not m_last else sorted(m_last.keys()))
 
 
 def main():
@@ -1073,7 +1173,7 @@ def main():
     sectors = finalize(results, info_cache, money_hist)
 
     data_date = max(r["data_date"] for r in results)
-    for r in results:                                   # ذخیره پول حقیقی روزانه برای میانگین ۵ روزه
+    for r in results:
         if r["flow"]:
             hist = money_hist.setdefault(r["code"], [])
             if not hist or hist[-1][0] != data_date:
