@@ -861,13 +861,29 @@ def finalize(results, info_cache, money_hist):
 
     sectors = []
     for name, rs_ in by_sector.items():
-        if name == "نامشخص" or len(rs_) < 4:
+        if name == "نامشخص" or len(rs_) < 3:
             continue
         mr = median(x["f"]["ret20"] for x in rs_)
-        fl = [x["flow"]["ratio"] for x in rs_ if x["flow"]]
-        sectors.append({"name": name, "ret20": mr, "flow": mean(fl) if fl else 0.0, "n": len(rs_)})
-    sectors.sort(key=lambda s: s["ret20"] + 20 * s["flow"], reverse=True)
-    hot = {s["name"]: s for s in sectors[:5]}
+        flow_rows = [x for x in rs_ if x.get("flow")]
+        net_rial = sum(x["flow"]["net"] for x in flow_rows)
+        gross_rial = sum((x["flow"]["buy_vol"] + x["flow"]["sell_vol"]) * x["price"]
+                         for x in flow_rows)
+        positive = sum(1 for x in flow_rows if x["flow"]["net"] > 0)
+        avg_ratio = net_rial / gross_rial if gross_rial > 0 else 0.0
+        sectors.append({
+            "name": name, "ret20": mr, "flow": avg_ratio, "n": len(rs_),
+            "flow_n": len(flow_rows), "net_rial": net_rial,
+            "net_billion_toman": net_rial / 1e10,
+            "positive_pct": 100.0 * positive / len(flow_rows) if flow_rows else 0.0,
+            "best": sorted(rs_, key=lambda x: (
+                x["score"], x["tech"], x["flow"]["net"] if x.get("flow") else -1e99
+            ), reverse=True)[:3],
+        })
+    # رتبه‌بندی صنعت بر اساس خالص پول حقیقی تجمیعی؛ نه میانگین ساده نسبت نمادها
+    sectors.sort(key=lambda s: (s["net_rial"], s["positive_pct"], s["ret20"]), reverse=True)
+    hot = {s["name"]: s for s in sorted(
+        sectors, key=lambda x: (x["ret20"] + 20 * x["flow"]), reverse=True
+    )[:5]}
 
     for r in results:
         parts = {"tech": r["tech"], "flow": flow_score(r["flow"], r["flow5"]),
@@ -1101,7 +1117,23 @@ def build_report(results, meta, sectors, self_test):
     if stale:
         L.insert(4, stale)
     if sectors:
-        L.append("🏭 صنایع داغ: " + " | ".join(f"{s['name']} ({s['ret20']:+.0f}%)" for s in sectors[:3]))
+        L.append("🏭 رتبه‌بندی صنایع بر اساس خالص ورود پول حقیقی")
+        L.append("ℹ️ مبالغ به میلیارد تومان؛ فقط نمادهای تحلیل‌شده و دارای داده پول حقیقی")
+        for i, s in enumerate(sectors[:5], 1):
+            L.append(
+                f"{i}) {s['name']} | خالص پول {s['net_billion_toman']:+,.1f} "
+                f"میلیارد تومان | نمادهای مثبت {s['positive_pct']:.0f}% "
+                f"| پوشش پول {s['flow_n']}/{s['n']} | بازده میانه ۲۰روزه {s['ret20']:+.1f}%"
+            )
+            if s["best"]:
+                best = s["best"][0]
+                flow_text = (f" | خالص حقیقی {best['flow']['net'] / 1e10:+,.2f} میلیارد تومان"
+                             if best.get("flow") else " | داده پول حقیقی ناموجود")
+                L.append(
+                    f"   نماد با امتیاز تحلیلی بالاتر: {best['symbol']} "
+                    f"({best['score']}/100){flow_text}"
+                )
+        L.append("⚠️ این رتبه‌بندی گزارش داده است، نه توصیه خرید یا فروش.")
     L.append("━━━━━━━━━━━━━━━━━━")
 
     if cats.get("CAND"):
