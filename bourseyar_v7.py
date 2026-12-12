@@ -875,9 +875,7 @@ def finalize(results, info_cache, money_hist):
             "flow_n": len(flow_rows), "net_rial": net_rial,
             "net_billion_toman": net_rial / 1e10,
             "positive_pct": 100.0 * positive / len(flow_rows) if flow_rows else 0.0,
-            "best": sorted(rs_, key=lambda x: (
-                x["score"], x["tech"], x["flow"]["net"] if x.get("flow") else -1e99
-            ), reverse=True)[:3],
+            "members": rs_,
         })
     # رتبه‌بندی صنعت بر اساس خالص پول حقیقی تجمیعی؛ نه میانگین ساده نسبت نمادها
     sectors.sort(key=lambda s: (s["net_rial"], s["positive_pct"], s["ret20"]), reverse=True)
@@ -908,6 +906,18 @@ def finalize(results, info_cache, money_hist):
     for r in results:
         r["effective_min_cov"] = effective_min
         r["cat"] = categorize(r)
+
+    # امتیاز نهایی هر نماد پس از محاسبه همه ستون‌ها آماده است؛ حالا بهترین‌های هر صنعت را تعیین کن.
+    for sector in sectors:
+        sector["best"] = sorted(
+            sector.pop("members", []),
+            key=lambda x: (
+                x["score"],
+                x["flow"]["net"] if x.get("flow") else -1e99,
+                x["tech"],
+            ),
+            reverse=True,
+        )[:3]
 
     return sectors, {"flow_avail": flow_avail, "board_avail": board_avail,
                      "effective_min": effective_min}
