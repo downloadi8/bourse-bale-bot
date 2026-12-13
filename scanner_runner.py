@@ -11,6 +11,7 @@ import re
 import sys
 import time
 import logging
+import csv
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
@@ -32,7 +33,7 @@ HEADERS = {
 }
 TIMEOUT = 22
 MAX_WORKERS = 6
-MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "900"))
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "752"))
 HISTORY_LIMIT = 60
 BALE_TOKEN = os.getenv("BALE_TOKEN", "").strip()
 BALE_CHAT_ID = os.getenv("BALE_CHAT_ID", "").strip()
@@ -187,29 +188,59 @@ def normalize_market_row(row: dict) -> dict:
     return out
 
 
-def select_candidates(rows: list[dict]) -> list[dict]:
-    equities = []
+def load_equity_universe() -> tuple[list[dict], int]:
+    """Load the validated 754-symbol universe stored in this repository."""
+    path = os.path.join(os.path.dirname(__file__), "equity_universe.csv")
+    if not os.path.exists(path):
+        raise RuntimeError("فایل مرجع equity_universe.csv در مخزن پیدا نشد.")
+    with open(path, "r", encoding="utf-8-sig", newline="") as handle:
+        records = list(csv.DictReader(handle))
+    if len(records) != 754:
+        raise RuntimeError(f"تعداد ردیف‌های Universe باید 754 باشد؛ مقدار فعلی: {len(records)}")
+    active = [r for r in records if str(r.get("active", "")).strip().lower() == "yes"]
+    if len(active) != 752:
+        raise RuntimeError(f"تعداد سهام فعال باید 752 باشد؛ مقدار فعلی: {len(active)}")
+    return active, len(records)
+
+
+def select_candidates(rows: list[dict], universe: list[dict]):
+    """Match TSETMC market-watch rows ONLY against the fixed validated universe."""
+    market_by_code = {}
     for raw in rows:
-        if not isinstance(raw, dict) or not is_equity(raw):
+        if isinstance(raw, dict):
+            code = get_inscode(raw)
+            if code:
+                market_by_code[code] = raw
+
+    candidates = []
+    matched = 0
+    missing_market = 0
+    no_live_trade_data = 0
+
+    for ref in universe:
+        code = str(ref.get("insCode", "")).strip()
+        raw = market_by_code.get(code)
+        if not raw:
+            missing_market += 1
             continue
+        matched += 1
         row = normalize_market_row(raw)
         value = number(row, "qTotCap")
-        trades = number(row, "zTotTran")
-        last = number(row, "pDrCotVal", "pClosing")
         volume = number(row, "qTotTran5J")
-        # In some TSETMC market-watch responses ztt is absent/zero even
-        # while qtj (traded volume) and qtc (traded value) are populated.
-        # Do not reject a valid share solely because trade-count is missing.
-        if value <= 0 or (trades <= 0 and volume <= 0) or last <= 0:
+        last = number(row, "pDrCotVal", "pClosing")
+        # A share remains in the universe even when it is temporarily suspended.
+        # It is sent for history analysis only when today's market-watch data is usable.
+        if value <= 0 or volume <= 0 or last <= 0:
+            no_live_trade_data += 1
             continue
         row["pDrCotVal"] = last
-        row["_symbol"] = get_symbol(raw)
-        row["_inscode"] = get_inscode(raw)
-        equities.append(row)
-    # Rank by current traded value; only the most active equities need history calls.
-    equities.sort(key=lambda x: number(x, "qTotCap"), reverse=True)
-    return equities[:MAX_SYMBOLS]
+        row["_symbol"] = str(ref.get("symbol", "")).strip()
+        row["_inscode"] = code
+        row["_segment"] = str(ref.get("segment", "")).strip()
+        candidates.append(row)
 
+    candidates.sort(key=lambda x: number(x, "qTotCap"), reverse=True)
+    return candidates[:MAX_SYMBOLS], matched, missing_market, no_live_trade_data
 
 def client_type_map() -> dict[str, dict]:
     try:
@@ -360,18 +391,22 @@ def main():
             get_flow(sample),
         )
 
-    candidates = select_candidates(rows)
-    equity_count = sum(1 for r in rows if isinstance(r, dict) and is_equity(r))
-    LOG.info("۲) پس از حذف ابزارهای غیرسهامی: %d نماد؛ انتخاب %d نماد فعال برای تاریخچه.",
-             equity_count, len(candidates))
+    universe, universe_total = load_equity_universe()
+    LOG.info("۲) فایل مرجع بارگذاری شد: %d سهم اصلی؛ %d فعال.", universe_total, len(universe))
+    candidates, matched_count, missing_market, no_live_data = select_candidates(rows, universe)
+    LOG.info(
+        "۳) تطبیق با TSETMC: %d از %d نماد؛ بدون رکورد بازار: %d؛ فاقد داده معاملاتی امروز: %d؛ آماده تحلیل: %d.",
+        matched_count, len(universe), missing_market, no_live_data, len(candidates)
+    )
     if not candidates:
-        # Send a diagnostic report instead of silently ending before Bale.
         message = (
             "⚠️ بورس‌یار | گزارش اجرای ناموفق\n"
+            f"فهرست مرجع: {universe_total} سهم اصلی (فعال: {len(universe)})\n"
             f"داده خام TSETMC: {len(rows)} ردیف\n"
-            f"نمادهای عبورکرده از فیلتر نوع ابزار: {equity_count}\n"
-            "نماد فعال برای دریافت تاریخچه پیدا نشد.\n"
-            "علت محتمل: فیلدهای ارزش/حجم/قیمت در پاسخ بازار با قالب فعلی هم‌خوان نیستند.\n"
+            f"تطبیق موفق با کد معاملاتی: {matched_count}\n"
+            f"بدون رکورد در دیده‌بان: {missing_market}\n"
+            f"فاقد قیمت/حجم/ارزش معتبر امروز: {no_live_data}\n"
+            "امروز هیچ نمادی برای دریافت تاریخچه و تحلیل آماده نبود.\n"
             "گزارش تشخیصی در GitHub Actions ثبت شده است."
         )
         LOG.error("هیچ نامزد فعالی باقی نماند؛ ارسال گزارش خطا به بله...")
