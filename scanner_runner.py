@@ -109,15 +109,23 @@ def nested_instrument(row: dict) -> dict:
 
 def get_symbol(row: dict) -> str:
     ins = nested_instrument(row)
-    return str(
-        row.get("lVal18AFC") or row.get("symbol") or row.get("symbolName")
-        or ins.get("lVal18AFC") or ins.get("symbol") or ""
-    ).strip()
+    # TSETMC has returned both verbose and compact column names across API versions.
+    value = (
+        row.get("lVal18AFC") or row.get("lva") or row.get("l18")
+        or row.get("symbol") or row.get("symbolName")
+        or ins.get("lVal18AFC") or ins.get("lva") or ins.get("l18")
+        or ins.get("symbol") or ""
+    )
+    return str(value).strip()
 
 
 def get_inscode(row: dict) -> str:
     ins = nested_instrument(row)
-    code = row.get("insCode") or row.get("inscode") or ins.get("insCode")
+    code = (
+        row.get("insCode") or row.get("inscode") or row.get("ins_code")
+        or row.get("instrumentCode") or ins.get("insCode")
+        or ins.get("inscode") or ins.get("ins_code")
+    )
     return str(code).strip() if code else ""
 
 
@@ -130,7 +138,10 @@ def is_equity(row: dict) -> bool:
     """Conservative equity-only exclusion; excludes funds, bonds, options and rights."""
     symbol = get_symbol(row)
     ins = nested_instrument(row)
-    name = str(row.get("lVal30") or row.get("name") or ins.get("lVal30") or "")
+    name = str(
+        row.get("lVal30") or row.get("lvc") or row.get("l30") or row.get("name")
+        or ins.get("lVal30") or ins.get("lvc") or ins.get("l30") or ""
+    )
     text = f"{symbol} {name}".replace("ي", "ی").replace("ك", "ک")
     blocked = (
         "صندوق", "ETF", "اوراق", "اختیار", "گواهی", "اسناد", "تسه",
@@ -146,7 +157,8 @@ def is_equity(row: dict) -> bool:
     # If TSETMC provides a textual paper/instrument type, reject known non-equities.
     type_text = " ".join(
         str(row.get(k, ins.get(k, "")))
-        for k in ("paperType", "instrumentType", "cgrValCot", "cGrValCot")
+        for k in ("paperType", "instrumentType", "cgrValCot", "cGrValCot",
+                  "cgrvalcot", "paper_type", "instrument_type")
     ).lower()
     if any(x in type_text for x in ("fund", "etf", "bond", "option", "حق تقدم", "صندوق")):
         return False
@@ -162,12 +174,12 @@ def normalize_market_row(row: dict) -> dict:
         "pClosing": ("pClosing", "pc"),
         "pDrCotVal": ("pDrCotVal", "pl"),
         "priceFirst": ("priceFirst", "pf"),
-        "priceMin": ("priceMin", "pMin"),
-        "priceMax": ("priceMax", "pMax"),
+        "priceMin": ("priceMin", "pMin", "pmin", "pmn"),
+        "priceMax": ("priceMax", "pMax", "pmax", "pmx"),
         "priceYesterday": ("priceYesterday", "py"),
-        "qTotTran5J": ("qTotTran5J", "qTotTran5"),
-        "qTotCap": ("qTotCap", "qTotCap"),
-        "zTotTran": ("zTotTran", "zTotTran"),
+        "qTotTran5J": ("qTotTran5J", "qTotTran5", "tvol", "qtottran5j"),
+        "qTotCap": ("qTotCap", "tval", "qtotcap"),
+        "zTotTran": ("zTotTran", "tno", "ztottran"),
     }
     out = dict(merged)
     for target, keys in aliases.items():
@@ -334,10 +346,21 @@ def main():
     LOG.info("۱) بررسی اتصال API بازار TSETMC...")
     rows = market_watch()
     LOG.info("اتصال TSETMC موفق؛ %d ردیف خام دریافت شد.", len(rows))
+    if rows and isinstance(rows[0], dict):
+        sample = rows[0]
+        LOG.info("ساختار ردیف نمونه TSETMC | کلیدها: %s", ",".join(list(sample.keys())[:35]))
+        LOG.info(
+            "نمونه شناسایی | نماد=%s | نام=%s | کد=%s | بازار=%s",
+            get_symbol(sample),
+            str(sample.get("lVal30") or sample.get("lvc") or sample.get("l30") or "")[:45],
+            get_inscode(sample),
+            get_flow(sample),
+        )
 
     candidates = select_candidates(rows)
+    equity_count = sum(1 for r in rows if isinstance(r, dict) and is_equity(r))
     LOG.info("۲) پس از حذف ابزارهای غیرسهامی: %d نماد؛ انتخاب %d نماد فعال برای تاریخچه.",
-             sum(1 for r in rows if isinstance(r, dict) and is_equity(r)), len(candidates))
+             equity_count, len(candidates))
     if not candidates:
         raise RuntimeError("پس از فیلتر اولیه هیچ نماد سهامی معتبری باقی نماند.")
 
