@@ -140,7 +140,8 @@ def is_equity(row: dict) -> bool:
         return False
     if not symbol or not get_inscode(row):
         return False
-    if get_flow(row) not in {1, 2, 4}:
+    flow = get_flow(row)
+    if flow and flow not in {1, 2, 4}:
         return False
     # If TSETMC provides a textual paper/instrument type, reject known non-equities.
     type_text = " ".join(
