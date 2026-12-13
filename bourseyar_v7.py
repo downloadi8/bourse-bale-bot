@@ -1,1387 +1,396 @@
 # -*- coding: utf-8 -*-
 """
-BourseYar v7.2 — فیلتر چندستونی بازار ایران با تشخیص خودکار پول حقیقی.
+BOURSEYAR - Python port of scanner_combined.txt
+Input contract:
+  history: list[dict], newest candle first (TSETMC closingPriceDaily rows)
+  today: dict with pClosing, pDrCotVal, priceFirst, priceMin, priceMax,
+         qTotTran5J, qTotCap, zTotTran, priceYesterday
+  client_type: TSETMC ClientType object (optional)
 
-ستون‌ها (امتیاز ۰..۱):
-  فنی (۳۰) | پول حقیقی (۲۵) | تابلو (۱۰) | بنیادی (۱۵) | قدرت نسبی (۲۰)
-
-کاندید فقط با رعایت همه‌ی شرایط:
-  - الگوی معتبر (BREAKOUT/PULLBACK/EARLY/SQUEEZE)
-  - امتیاز ≥ ۶۸ | پوشش ≥ MIN_COVERAGE | R/R ≥ ۱٫۲
-  - ورود پول حقیقی (اگر داده موجود) | عدم زیان‌دهی بنیادی
-
-حالت‌ها:
-  پیش‌فرض       : اسکن + ارسال به بله
-  --dry         : اسکن + چاپ در ترمینال
-  --backtest    : ارزیابی ستون فنی روی تاریخچه
-  --fields      : تشخیص فیلدها و استراتژی پول حقیقی
-
-اجرا: python bourseyar_v7_2.py [--dry|--backtest|--fields]
+Returns four independent lanes. A signal in one lane is NOT dependent on
+signals in the other lanes. This module does not fetch data or send Bale messages.
 """
-import argparse
-import concurrent.futures
-import json
-import logging
-import os
-import sys
-import time
-from bisect import bisect_left
-from datetime import datetime
-from statistics import mean, median
-from threading import local
-from zoneinfo import ZoneInfo
+from __future__ import annotations
+from math import log, sqrt
+from statistics import median
+from typing import Any
 
-import requests
-
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
-
-# ===================== تنظیمات =====================
-BALE_TOKEN = os.getenv("BALE_TOKEN", "").strip()
-BALE_CHAT_ID = os.getenv("BALE_CHAT_ID", "").strip()
-STATE_DIR = os.getenv("STATE_DIR", "state")
-
-BASE_URL = "https://cdn.tsetmc.com/api"
-MARKET_URL = BASE_URL + "/ClosingPrice/GetMarketWatch"
-HISTORY_URL = BASE_URL + "/ClosingPrice/GetClosingPriceDailyList/{}/0"
-INFO_URL = BASE_URL + "/Instrument/GetInstrumentInfo/{}"
-
-TZ = ZoneInfo("Asia/Tehran")
-TRADING_WEEKDAYS = {5, 6, 0, 1, 2}
-ALLOWED_FLOWS = {1, 2, 4}
-MAX_WORKERS = 8
-MAX_SCAN = 700
-MAX_SCAN_CLOSED = 1300
-MIN_HISTORY = 120
-MIN_VALUE_RIAL = 3e10
-MIN_TRADES = 30
-
-WEIGHTS = {"tech": 30, "flow": 25, "board": 10, "fund": 15, "rs": 20}
-CANDIDATE_SCORE = 68
-WATCH_SCORE = 55
-MIN_COVERAGE = 4
-MIN_RR = 1.2
-HORIZONS = (5, 10, 20)
-
-SETUP_FA = {
-    "BREAKOUT": "شکست سقف با حجم", "PULLBACK": "پولبک به EMA20",
-    "EARLY": "شروع روند (برگشت تازه)", "SQUEEZE": "فشردگی؛ آماده خروج",
-    "TREND": "ادامه روند", "HOT": "قوی ولی اشباع", "DOWN": "روند نزولی",
-    "NEUTRAL": "خنثی",
+CFG = {
+    "min_history": 25, "min_value": 2_000_000_000, "min_trades": 20,
+    "volume_mode": "value", "max_history": 60,
+    "weights": {"wyckoff": 5, "breakout": 4, "zscore": 2,
+                "ichi_real": 4, "qm": 3, "ichi_stoch": 2,
+                "explosive": 3, "w_bottom": 4, "inflection": 2,
+                "asc_channel": 3, "golden_support": 3},
 }
 
-thread_local = local()
-logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*",
-    "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8",
-    "Origin": "https://www.tsetmc.com",
-    "Referer": "https://www.tsetmc.com/",
-}
-
-
-class Skip(Exception):
-    def __init__(self, reason):
-        self.reason = reason
-        super().__init__(reason)
-
-
-# ===================== ابزار عمومی =====================
-def fa(s):
-    return (str(s or "").replace("ي", "ی").replace("ك", "ک")
-            .replace("\u200c", " ").replace("\u200f", "").strip())
-
-
-def num(v):
+def n(x: Any, default: float = 0.0) -> float:
     try:
-        if v is None or isinstance(v, bool):
-            return 0.0
-        if isinstance(v, str):
-            v = v.replace(",", "").strip()
-        return float(v)
-    except (ValueError, TypeError):
-        return 0.0
-
-
-def first_pos(d, keys):
-    for k in keys:
-        x = num(d.get(k)) if isinstance(d, dict) else 0.0
-        if x > 0:
-            return x
-    return 0.0
-
-
-def get_text(d, keys):
-    for k in keys:
-        v = d.get(k)
-        if v is not None and str(v).strip():
-            return str(v).strip()
-    return ""
-
-
-def extract_list(data, keys):
-    for k in keys:
-        v = data.get(k)
-        if isinstance(v, list):
-            return v
-        if isinstance(v, dict):
-            return [v]
-    return []
-
-
-def clamp(x, lo=0.0, hi=1.0):
-    return max(lo, min(hi, x))
-
-
-def pct(a, b):
-    return (a - b) / b * 100 if b else 0.0
-
-
-def pct_rank(sorted_vals, x):
-    return bisect_left(sorted_vals, x) / len(sorted_vals) if sorted_vals else 0.5
-
-
-def gregorian_to_jalali(gy, gm, gd):
-    gdm = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    gy2, gm2, gd2 = gy - 1600, gm - 1, gd - 1
-    g_no = 365 * gy2 + (gy2 + 3) // 4 - (gy2 + 99) // 100 + (gy2 + 399) // 400
-    for i in range(gm2):
-        g_no += gdm[i]
-    if gm > 2 and ((gy % 4 == 0 and gy % 100 != 0) or gy % 400 == 0):
-        g_no += 1
-    g_no += gd2
-    j_no = g_no - 79
-    j_np = j_no // 12053
-    j_no %= 12053
-    jy = 979 + 33 * j_np + 4 * (j_no // 1461)
-    j_no %= 1461
-    if j_no >= 366:
-        jy += (j_no - 1) // 365
-        j_no = (j_no - 1) % 365
-    if j_no < 186:
-        jm, jd = 1 + j_no // 31, 1 + j_no % 31
-    else:
-        jm, jd = 7 + (j_no - 186) // 30, 1 + (j_no - 186) % 30
-    return jy, jm, jd
-
-
-def jdate(d):
-    try:
-        d = int(d)
-        jy, jm, jd = gregorian_to_jalali(d // 10000, d // 100 % 100, d % 100)
-        return f"{jy}/{jm:02d}/{jd:02d}"
-    except Exception:
-        return "؟"
-
-
-def load_state(name, default):
-    try:
-        with open(os.path.join(STATE_DIR, name), encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+        v = float(x)
+        return v if v == v and abs(v) != float("inf") else default
+    except (TypeError, ValueError):
         return default
 
+def field(row, *keys, default=0):
+    for k in keys:
+        if k in row and row[k] is not None:
+            return row[k]
+    return default
 
-def save_state(name, data):
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        with open(os.path.join(STATE_DIR, name), "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    except Exception as exc:
-        logging.warning("save_state %s: %s", name, exc)
-
-
-# ===================== HTTP / بله =====================
-def get_session():
-    if not hasattr(thread_local, "session"):
-        thread_local.session = requests.Session()
-        thread_local.session.headers.update(HEADERS)
-    return thread_local.session
-
-
-def get_json(url, params=None, retries=3, timeout=30):
-    last = None
-    for attempt in range(retries):
-        try:
-            r = get_session().get(url, params=params, timeout=timeout)
-            r.raise_for_status()
-            data = r.json()
-            if not isinstance(data, dict):
-                raise ValueError("invalid json")
-            return data
-        except Exception as exc:
-            last = exc
-            time.sleep(1.0 * (attempt + 1))
-    raise RuntimeError(str(last))
-
-
-def send_bale(message):
-    if not BALE_TOKEN or not BALE_CHAT_ID:
-        logging.error("BALE_TOKEN / BALE_CHAT_ID تنظیم نشده")
-        return False
-    url = f"https://tapi.bale.ai/bot{BALE_TOKEN}/sendMessage"
-    chunks = []
-    while len(message) > 3500:
-        cut = message.rfind("\n", 0, 3500)
-        cut = cut if cut > 0 else 3500
-        chunks.append(message[:cut])
-        message = message[cut:]
-    if message:
-        chunks.append(message)
-    ok = True
-    for ch in chunks:
-        try:
-            r = requests.post(url, json={"chat_id": BALE_CHAT_ID, "text": ch}, timeout=25)
-            r.raise_for_status()
-            ok = ok and r.json().get("ok", False)
-        except Exception as exc:
-            logging.error("BALE: %s", exc)
-            ok = False
-        time.sleep(0.3)
-    return ok
-
-
-# ===================== بازار و فیلتر نماد =====================
-def market_params(market=0, board=True):
-    p = [("market", str(market)), ("industrialGroup", ""), ("showTraded", "false"),
-         ("withBestLimits", "true" if board else "false"), ("hEven", "0"), ("RefID", "0")]
-    p += [(f"paperTypes[{i}]", str(i + 1)) for i in range(9)]
-    return p
-
-
-def fetch_market(board=True):
-    rows = []
-    try:
-        data = get_json(MARKET_URL, params=market_params(0, board), retries=3, timeout=60)
-        rows = extract_list(data, ["marketwatch", "marketWatch", "MarketWatch"])
-    except Exception as exc:
-        logging.warning("market 0: %s", exc)
-    if not any(isinstance(r, dict) and num(r.get("flow")) in ALLOWED_FLOWS for r in rows):
-        rows = []
-        for fl in (1, 2, 4):
-            try:
-                data = get_json(MARKET_URL, params=market_params(fl, board), retries=2, timeout=60)
-                for r in extract_list(data, ["marketwatch", "marketWatch", "MarketWatch"]):
-                    if isinstance(r, dict):
-                        r = dict(r)
-                        r["_flow"] = fl
-                        rows.append(r)
-            except Exception as exc:
-                logging.warning("market %s: %s", fl, exc)
-    return rows
-
-
-STRONG_EXCLUDE = ["صندوق", "اختیار", "حق تقدم", "آتی", "سلف", "صکوک", "مرابحه", "گواهی سپرده"]
-WEAK_EXCLUDE = ["اوراق", "اجاره", "اسناد", "تسهیلات", "خزانه", "مشارکت", "شاخص", "سپرده"]
-
-
-def is_equity(row, sym, name):
-    text = sym + " " + name
-    if any(w in text for w in STRONG_EXCLUDE) or name.startswith("ح ") or name.startswith("ح."):
-        return False
-    isin = get_text(row, ["cIsin"]).upper()
-    if isin:
-        return isin.startswith("IRO1")
-    if any(w in text for w in WEAK_EXCLUDE):
-        return False
-    return not (sym[-1:].isdigit() and sym[-1:] != "0")
-
-
-def parse_board(row):
-    bl = row.get("blDs")
-    out = {"valid": False}
-    if not isinstance(bl, list) or not bl:
-        return out
-    bq = sum(num(x.get("qTitMeDem")) for x in bl)
-    aq = sum(num(x.get("qTitMeOf")) for x in bl)
-    bo = sum(num(x.get("zOrdMeDem")) for x in bl)
-    ao = sum(num(x.get("zOrdMeOf")) for x in bl)
-    if bq + aq <= 0:
-        return out
-    bid1, ask1 = num(bl[0].get("qTitMeDem")), num(bl[0].get("qTitMeOf"))
-    ratio = bq / aq if aq > 0 else 9.0
-    per_order = (bq / max(bo, 1)) / (aq / max(ao, 1)) if aq > 0 else 5.0
-    return {"valid": True, "ratio": min(ratio, 9.0), "per_order": min(per_order, 5.0),
-            "queue_buy": bid1 > 0 and ask1 == 0, "queue_sell": ask1 > 0 and bid1 == 0}
-
-
-def build_universe(rows, stats=None):
-    st = stats if stats is not None else {}
-    for k in ("total", "no_code", "bad_flow", "not_equity", "no_price", "illiquid"):
-        st[k] = 0
-    cands, seen = [], set()
-    for r in rows:
-        if not isinstance(r, dict):
-            continue
-        st["total"] += 1
-        code = get_text(r, ["insCode", "inscode"])
-        sym = fa(get_text(r, ["lVal18AFC", "lva", "symbol"]))
-        name = fa(get_text(r, ["lVal30", "name"]))
-        if not code or not sym or code in seen:
-            st["no_code"] += 1
-            continue
-        flow = int(num(r.get("flow")) or num(r.get("_flow")))
-        if flow not in ALLOWED_FLOWS:
-            st["bad_flow"] += 1
-            continue
-        if not is_equity(r, sym, name):
-            st["not_equity"] += 1
-            continue
-        price = first_pos(r, ["pDrCotVal", "pClosing", "priceYesterday"])
-        if price <= 0:
-            st["no_price"] += 1
-        last = max(price, num(r.get("pClosing")))
-        upper, lower = num(r.get("psGelStaMax")), num(r.get("psGelStaMin"))
-        seen.add(code)
-        cands.append({
-            "code": code, "symbol": sym, "name": name, "flow": flow, "price": price,
-            "yesterday": num(r.get("priceYesterday")) or price,
-            "volume": num(r.get("qTotTran5J")), "trades": num(r.get("zTotTran")),
-            "value": num(r.get("qTotCap")),
-            "limit_up": upper > 0 and last >= upper * 0.998,
-            "limit_down": lower > 0 and 0 < price <= lower * 1.002,
-            "board": parse_board(r), "row": r,
-        })
-    active = bool(cands) and sum(1 for c in cands if c["trades"] > 0) >= 0.2 * len(cands)
-    st["market_active"] = active
-    if active:
-        out = [c for c in cands if c["trades"] >= MIN_TRADES and c["value"] >= MIN_VALUE_RIAL]
-        st["illiquid"] = len(cands) - len(out)
-    else:
-        out = cands
-    out.sort(key=lambda c: c["value"], reverse=True)
-    st["accepted"] = len(out)
-    return out
-
-
-# ===================== کندل‌ها و تعدیل =====================
-def best_close_key(rows):
-    best, best_hits = "pDrCotVal", -1
-    for k in ("pDrCotVal", "pClosing"):
-        hits = 0
-        for a, b in zip(rows, rows[1:]):
-            c, y = num(a.get(k)), num(b.get("priceYesterday"))
-            if c > 0 and y > 0 and abs(y / c - 1) < 0.001:
-                hits += 1
-        if hits > best_hits:
-            best, best_hits = k, hits
-    return best
-
-
-def adjust_factors(c, y):
-    n = len(c)
-    cum, f_cum, events = [1.0] * n, 1.0, []
-    for i in range(n - 1, -1, -1):
-        cum[i] = f_cum
-        if i > 0 and y[i] > 0 and c[i - 1] > 0:
-            f = y[i] / c[i - 1]
-            if abs(f - 1) > 0.005 and 0.2 < f < 5:
-                f_cum *= f
-                events.append(i)
-    if len(events) > n * 0.1:
-        return [1.0] * n, []
-    return cum, events
-
-
-def candles_from_rows(rows, market=None, now=None):
-    rows = [r for r in rows if isinstance(r, dict) and num(r.get("dEven")) > 0
-            and ("zTotTran" not in r or num(r.get("zTotTran")) > 0)]
-    rows.sort(key=lambda r: num(r.get("dEven")))
-    if len(rows) < MIN_HISTORY:
-        raise Skip("no_history")
-    key = best_close_key(rows)
-    d, c, h, l, v, y = [], [], [], [], [], []
-    for r in rows:
-        cl = num(r.get(key)) or num(r.get("pClosing")) or num(r.get("pDrCotVal"))
-        if cl <= 0:
-            continue
-        hi = num(r.get("priceMax")) or cl
-        lo = num(r.get("priceMin")) or cl
-        d.append(int(num(r.get("dEven"))))
-        c.append(cl)
-        h.append(max(hi, cl))
-        l.append(min(lo, cl))
-        v.append(max(num(r.get("qTotTran5J")), 0.0))
-        y.append(num(r.get("priceYesterday")))
-    if len(c) < MIN_HISTORY:
-        raise Skip("invalid_ohlc")
-
-    now = now or datetime.now(TZ)
-    today = int(now.strftime("%Y%m%d"))
-    lc = (num(market["row"].get(key)) or market["price"]) if market else 0.0
-    if (market and lc > 0 and d[-1] < today and now.weekday() in TRADING_WEEKDAYS
-            and now.hour >= 9 and market["trades"] > 0):
-        lv = market["volume"]
-        if not (abs(lc - c[-1]) < 1e-9 and abs(lv - v[-1]) < 1):
-            lh = num(market["row"].get("pMax")) or lc
-            ll = num(market["row"].get("pMin")) or lc
-            d.append(today)
-            c.append(lc)
-            h.append(max(lh, lc))
-            l.append(min(ll, lc))
-            v.append(lv)
-            y.append(market["yesterday"])
-
-    cum, events = adjust_factors(c, y)
-    n = len(c)
-    return {
-        "d": d,
-        "c": [a * b for a, b in zip(c, cum)],
-        "h": [a * b for a, b in zip(h, cum)],
-        "l": [a * b for a, b in zip(l, cum)],
-        "v": [a / b for a, b in zip(v, cum)],
-        "adj_recent": any(e >= n - 5 for e in events),
-    }
-
-
-# ===================== اندیکاتورها =====================
-def ema_full(v, p):
-    out = [None] * len(v)
-    if len(v) < p:
-        return out
-    k = 2 / (p + 1)
-    out[p - 1] = sum(v[:p]) / p
-    for i in range(p, len(v)):
-        out[i] = v[i] * k + out[i - 1] * (1 - k)
-    return out
-
-
-def rsi_full(c, p=14):
-    n = len(c)
-    out = [None] * n
-    if n <= p:
-        return out
-    g = [max(c[i] - c[i - 1], 0) for i in range(1, n)]
-    ls = [max(c[i - 1] - c[i], 0) for i in range(1, n)]
-    ag, al = sum(g[:p]) / p, sum(ls[:p]) / p
-    out[p] = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
-    for k in range(p, n - 1):
-        ag = (ag * (p - 1) + g[k]) / p
-        al = (al * (p - 1) + ls[k]) / p
-        out[k + 1] = 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
-    return out
-
-
-def macd_full(c):
-    e12, e26 = ema_full(c, 12), ema_full(c, 26)
-    macd = [a - b if a is not None and b is not None else None for a, b in zip(e12, e26)]
-    first = next((i for i, x in enumerate(macd) if x is not None), None)
-    sig = [None] * len(c)
-    if first is not None and len(c) - first >= 9:
-        for j, x in enumerate(ema_full(macd[first:], 9)):
-            sig[first + j] = x
-    hist = [m - s if m is not None and s is not None else None for m, s in zip(macd, sig)]
-    return macd, sig, hist
-
-
-def atr_full(h, l, c, p=14):
-    n = len(c)
-    out = [None] * n
-    if n <= p:
-        return out
-    tr = [0.0] * n
-    for i in range(1, n):
-        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
-    a = sum(tr[1:p + 1]) / p
-    out[p] = a
-    for i in range(p + 1, n):
-        a = (a * (p - 1) + tr[i]) / p
-        out[i] = a
-    return out
-
-
-def supertrend_full(h, l, c, p=10, m=3.0):
-    n = len(c)
-    atr = atr_full(h, l, c, p)
-    trend, line = [0] * n, [None] * n
-    fu = fl = None
-    tr = 1
-    for i in range(n):
-        if atr[i] is None:
-            continue
-        mid = (h[i] + l[i]) / 2
-        bu, bl = mid + m * atr[i], mid - m * atr[i]
-        if fu is None:
-            fu, fl = bu, bl
-            tr = 1 if c[i] >= mid else -1
-        else:
-            fu = bu if (bu < fu or c[i - 1] > fu) else fu
-            fl = bl if (bl > fl or c[i - 1] < fl) else fl
-            if tr == 1 and c[i] < fl:
-                tr = -1
-            elif tr == -1 and c[i] > fu:
-                tr = 1
-        trend[i] = tr
-        line[i] = fl if tr == 1 else fu
-    return trend, line
-
-
-def obv_full(c, v):
-    o = [0.0] * len(c)
-    for i in range(1, len(c)):
-        o[i] = o[i - 1] + (v[i] if c[i] > c[i - 1] else -v[i] if c[i] < c[i - 1] else 0)
-    return o
-
-
-def bandwidth_full(c, p=20):
-    out = [None] * len(c)
-    for i in range(p - 1, len(c)):
-        w = c[i - p + 1:i + 1]
-        m = sum(w) / p
-        sd = (sum((x - m) ** 2 for x in w) / p) ** 0.5
-        out[i] = 4 * sd / m if m > 0 else None
-    return out
-
-
-def compute_series(c, h, l, v):
-    trend, line = supertrend_full(h, l, c)
-    obv = obv_full(c, v)
-    _, _, hist = macd_full(c)
-    return {"c": c, "h": h, "l": l, "v": v, "ema20": ema_full(c, 20), "ema50": ema_full(c, 50),
-            "rsi": rsi_full(c), "hist": hist, "atr": atr_full(h, l, c), "trend": trend,
-            "line": line, "bw": bandwidth_full(c), "obv": obv, "obv_ema": ema_full(obv, 10)}
-
-
-# ===================== ستون فنی =====================
-def snapshot(S, i):
-    c, h, l, v = S["c"], S["h"], S["l"], S["v"]
-    need = [S["ema20"][i], S["ema50"][i], S["rsi"][i], S["hist"][i], S["atr"][i], S["bw"][i]]
-    if i < 60 or any(x is None for x in need) or S["trend"][i] == 0:
-        return None
-    if S["hist"][i - 1] is None or S["rsi"][i - 1] is None or S["ema50"][i - 5] is None:
-        return None
-    pv = [x for x in v[i - 20:i] if x > 0]
-    if len(pv) < 10:
-        return None
-    bw_hist = [x for x in S["bw"][max(0, i - 120):i + 1] if x is not None]
-    age = 1
-    while i - age >= 0 and S["trend"][i - age] == S["trend"][i]:
-        age += 1
-    high20 = max(h[i - 20:i])
-    ob_days = 0
-    for k in range(i, max(-1, i - 20), -1):
-        if S["rsi"][k] is not None and S["rsi"][k] > 70:
-            ob_days += 1
-        else:
-            break
-    return {
-        "close": c[i], "ema20": S["ema20"][i], "ema50": S["ema50"][i],
-        "ema50_up": S["ema50"][i] > S["ema50"][i - 5],
-        "rsi": S["rsi"][i], "hist": S["hist"][i], "hist_prev": S["hist"][i - 1],
-        "atr": S["atr"][i], "vr": v[i] / mean(pv), "high20": high20,
-        "dist20": pct(c[i], high20), "trend": S["trend"][i], "st_line": S["line"][i],
-        "st_age": age, "bw_pct": sum(1 for x in bw_hist if x <= S["bw"][i]) / len(bw_hist),
-        "obv_up": S["obv"][i] > S["obv_ema"][i], "ret20": pct(c[i], c[i - 20]),
-        "ret60": pct(c[i], c[i - 60]), "low10": min(l[i - 9:i + 1]),
-        "rsi_days_ob": ob_days,
-    }
-
-
-def tech_score(f):
-    c = f["close"]
-    trend = (0.30 * (c > f["ema20"]) + 0.25 * (f["ema20"] > f["ema50"])
-             + 0.30 * (f["trend"] == 1) + 0.15 * f["ema50_up"])
-    if pct(c, f["ema20"]) > 15:
-        trend *= 0.8
-    r = f["rsi"]
-    rsi_s = (1.0 if 50 <= r <= 68 else 0.55 if 68 < r <= 76 else 0.35 if r > 76
-             else 0.6 if 42 <= r < 50 else 0.15)
-    macd_s = (1.0 if f["hist"] > 0 and f["hist"] > f["hist_prev"] else 0.6 if f["hist"] > 0
-              else 0.35 if f["hist"] > f["hist_prev"] else 0.1)
-    mom = 0.6 * rsi_s + 0.4 * macd_s
-    vr = f["vr"]
-    vol = 1.0 if vr >= 2 else 0.8 if vr >= 1.5 else 0.5 if vr >= 1 else 0.25 if vr >= 0.7 else 0.1
-    vol = min(1.0, vol + (0.1 if f["obv_up"] else 0.0))
-    d = f["dist20"]
-    struct = (1.0 if -3 <= d <= 4 else 0.7 if -8 <= d < -3 else 0.5 if 4 < d <= 10
-              else 0.4 if -15 <= d < -8 else 0.15)
-    if f["bw_pct"] <= 0.2 and c > f["ema20"]:
-        struct = min(1.0, struct + 0.15)
-    return clamp(0.35 * trend + 0.25 * mom + 0.20 * vol + 0.20 * struct)
-
-
-def classify_setup(f, flow_ratio=None):
-    c = f["close"]
-    up = f["trend"] == 1 and c > f["ema50"]
-    if f["trend"] == -1 and c < f["ema50"]:
-        return "DOWN"
-    ext = pct(c, f["ema20"])
-    if up and f["rsi"] > 72:
-        return "HOT"
-    if up and c >= f["high20"] and f["vr"] >= 1.5:
-        return "BREAKOUT"
-    if f["st_age"] <= 3 and f["trend"] == 1 and c > f["ema20"]:
-        return "EARLY"
-    if up and f["ema20"] > f["ema50"] and 0 <= ext <= 3 and 40 <= f["rsi"] <= 62:
-        return "PULLBACK"
-    if f["bw_pct"] <= 0.2 and c > f["ema20"] and (flow_ratio or 0) > 0:
-        return "SQUEEZE"
-    return "TREND" if up else "NEUTRAL"
-
-
-def trade_plan(S, i, f, setup):
-    entry, atr = f["close"], f["atr"]
-    min_risk = 1.2 * atr
-    max_risk = max(min_risk, min(0.08 * entry, 3.0 * atr))
-    risk = clamp(entry - (min(f["low10"], f["ema20"]) - 0.3 * atr), min_risk, max_risk)
-    h = S["h"]
-    levels = sorted({max(h[max(0, i - n):i]) for n in (20, 60, 120)})
-    res = next((x for x in levels if x > entry * 1.005), None)
-    trig = {
-        "BREAKOUT": f"ورود فقط با تثبیت بالای سقف ۲۰روزه ({f['high20']:,.0f})",
-        "PULLBACK": f"ناحیه ورود: EMA20 ({f['ema20']:,.0f}) تا {f['ema20'] * 1.02:,.0f}",
-        "EARLY": f"تأیید: بسته شدن بالای سقف ۵روزه ({max(h[i - 4:i + 1]):,.0f})",
-        "SQUEEZE": f"ورود با شکست سقف ۱۰روزه ({max(h[i - 10:i]):,.0f})",
-        "TREND": f"منتظر پولبک به EMA20 ({f['ema20']:,.0f})",
-        "HOT": "پرریسک؛ منتظر پولبک یا فشردگی جدید",
-    }.get(setup, "")
-    return {"entry": entry, "stop": entry - risk, "risk_pct": risk / entry * 100,
-            "resistance": res, "t2": entry + 2 * risk, "t3": entry + 3 * risk, "trigger": trig}
-
-
-# ===================== پول حقیقی (تشخیص خودکار) =====================
-_MONEY_STRATEGY = None
-
-MONEY_URL_TEMPLATES = {
-    "cdn_today": "https://cdn.tsetmc.com/api/ClientType/GetClientType/{code}/1/0",
-    "cdn_latest": "https://cdn.tsetmc.com/api/ClientType/GetClientType/{code}/1/{latest}",
-    "direct_today": "https://tsetmc.com/api/ClientType/GetClientType/{code}/1/0",
-    "direct_latest": "https://tsetmc.com/api/ClientType/GetClientType/{code}/1/{latest}",
-    "old_today": "https://old.tsetmc.com/api/ClientType/GetClientType/{code}/1/0",
-}
-
-
-def _normalize_key(k):
-    return str(k).lower().replace("_", "").replace("-", "").replace(" ", "")
-
-
-def _find_field(d, *candidates):
-    if not isinstance(d, dict):
-        return 0.0
-    normed = {_normalize_key(k): v for k, v in d.items()}
-    for c in candidates:
-        nk = _normalize_key(c)
-        if nk in normed:
-            try:
-                return float(normed[nk])
-            except (ValueError, TypeError):
-                pass
-    return 0.0
-
-
-def _parse_client_type(data):
-    if not isinstance(data, dict):
-        return None
-    for key in ("clientType", "ClientType", "clientTypeHistory"):
-        ct = data.get(key)
-        if isinstance(ct, list) and ct:
-            items = [x for x in ct if isinstance(x, dict)]
-            if not items:
-                continue
-            items.sort(key=lambda x: str(x.get("recDate", "")), reverse=True)
-            return items[0]
-        if isinstance(ct, dict) and ct:
-            return ct
-    if any("buy" in str(k).lower() for k in data.keys()):
-        return data
-    return None
-
-
-def flow_metrics(d, price):
-    if not isinstance(d, dict) or not d:
-        return None
-    bv = _find_field(d, "buy_I_Volume", "Buy_I_Volume", "buyI_Volume", "buyRealVolume", "realBuyVolume")
-    sv = _find_field(d, "sell_I_Volume", "Sell_I_Volume", "sellI_Volume", "sellRealVolume", "realSellVolume")
-    bc = _find_field(d, "buy_CountI", "Buy_CountI", "buyI_Count", "buyRealCount", "realBuyCount")
-    sc = _find_field(d, "sell_CountI", "Sell_CountI", "sellI_Count", "sellRealCount", "realSellCount")
+def client_metrics(ct, price):
+    ct = ct or {}
+    bv = n(field(ct, "buy_I_Volume", "Buy_I_Volume"))
+    sv = n(field(ct, "sell_I_Volume", "Sell_I_Volume"))
+    bc = n(field(ct, "buy_CountI", "Buy_CountI"))
+    sc = n(field(ct, "sell_CountI", "Sell_CountI"))
     if bv + sv <= 0:
-        return None
-    power = (bv / max(bc, 1)) / (sv / max(sc, 1)) if sv > 0 and sc > 0 else (5.0 if bv > 0 else 0.0)
-    return {"ratio": (bv - sv) / (bv + sv), "power": min(power, 5.0), "net": (bv - sv) * price,
-            "buy_vol": bv, "sell_vol": sv, "buy_count": bc, "sell_count": sc}
+        return {"available": False, "power": 0, "net_value": 0, "ratio": 0}
+    power = (bv / max(bc, 1)) / (sv / max(sc, 1)) if sv and sc else (5 if bv else 0)
+    return {"available": True, "power": min(power, 5),
+            "net_value": (bv - sv) * price,
+            "ratio": (bv - sv) / (bv + sv),
+            "buy_volume": bv, "sell_volume": sv,
+            "buy_count": bc, "sell_count": sc}
 
+def _bar(row):
+    return {
+        "o": n(field(row, "priceFirst", "PriceFirst")),
+        "c": n(field(row, "pClosing", "PClosing")),
+        "last": n(field(row, "pDrCotVal", "PDrCotVal")),
+        "h": n(field(row, "priceMax", "PriceMax")),
+        "l": n(field(row, "priceMin", "PriceMin")),
+        "v": n(field(row, "qTotTran5J", "QTotTran5J")),
+        "value": n(field(row, "qTotCap", "QTotCap")),
+        "trades": n(field(row, "zTotTran", "ZTotTran")),
+        "y": n(field(row, "priceYesterday", "PriceYesterday")),
+    }
 
-def _fetch_money_url(code, latest_date, strategy=None):
-    s = strategy or _MONEY_STRATEGY
-    if not s or s not in MONEY_URL_TEMPLATES:
-        return None
-    url = MONEY_URL_TEMPLATES[s].format(code=code, latest=latest_date or 0)
-    try:
-        raw = get_json(url, retries=1, timeout=10)
-        return _parse_client_type(raw)
-    except Exception:
-        return None
+def _valid(b):
+    return b["c"] > 0 and b["h"] >= b["l"] > 0
 
+def _rsi(closes, period=14):
+    if len(closes) <= period: return None
+    gains = [max(closes[i]-closes[i-1], 0) for i in range(1, len(closes))]
+    losses = [max(closes[i-1]-closes[i], 0) for i in range(1, len(closes))]
+    ag, al = sum(gains[:period])/period, sum(losses[:period])/period
+    for i in range(period, len(gains)):
+        ag = (ag*(period-1)+gains[i])/period
+        al = (al*(period-1)+losses[i])/period
+    return 100.0 if al == 0 else 100-100/(1+ag/al)
 
-def detect_money_strategy(samples):
-    global _MONEY_STRATEGY
-    for strategy in ("cdn_today", "cdn_latest", "direct_today", "direct_latest", "old_today"):
-        for code, latest in samples:
-            try:
-                data = _fetch_money_url(code, latest, strategy=strategy)
-                if data and flow_metrics(data, 1000.0):
-                    _MONEY_STRATEGY = strategy
-                    logging.info("money flow: strategy '%s' works", strategy)
-                    return strategy
-            except Exception:
-                continue
-    _MONEY_STRATEGY = None
-    logging.warning("money flow: هیچ استراتژی‌ای پاسخ نداد — ستون پول غیرفعال")
+def _sma(a, p):
+    return sum(a[:p])/p if len(a) >= p else None
+
+def _signal(name, description="", **extra):
+    return {"module": name, "description": description, **extra}
+
+def _wyckoff(h, t, cm):
+    if not cm["available"] or len(h) < 20: return None
+    today_v = t["v"] if CFG["volume_mode"] == "shares" else t["value"]
+    spread = t["h"]-t["l"]
+    if spread <= 0: return None
+    close_pos = (t["last"]-t["l"])/spread
+    prev = h[1:min(len(h), 61)]
+    lows = [b["l"] for b in prev if b["l"] > 0]
+    highs = [b["h"] for b in prev if b["h"] > 0]
+    if not lows or not highs: return None
+    low60, high60 = min(lows+[t["l"]]), max(highs+[t["h"]])
+    high20 = max([b["h"] for b in h[1:21] if b["h"] > 0] or [0])
+    dlow = (t["last"]-low60)/low60*100
+    dhigh60 = (high60-t["last"])/high60*100
+    dhigh20 = (high20-t["last"])/high20*100 if high20 else 999
+    vols = [b["v"] if CFG["volume_mode"]=="shares" else b["value"]
+            for b in h[1:21] if (b["v"] if CFG["volume_mode"]=="shares" else b["value"]) > 0]
+    if len(vols) < 10: return None
+    vr = today_v/median(vols)
+    sig = None
+    for b in h[1:16]:
+        sp = b["h"]-b["l"]
+        if sp <= 0: continue
+        v = b["v"] if CFG["volume_mode"]=="shares" else b["value"]
+        ratio = v/median(vols)
+        if b["c"] < b["o"] and ratio >= 1.8 and (b["c"]-b["l"])/sp >= .40:
+            if sig is None or ratio > sig["vr"]: sig={"low":b["l"],"high":b["h"],"vr":ratio}
+    status, pattern, stop = "", "", 0
+    if sig and t["l"] >= sig["low"] and dlow <= 40:
+        mid=(sig["low"]+sig["high"])/2
+        breakout=t["last"]>sig["high"] and t["last"]>t["o"] and close_pos>=.60
+        dry=vr<1 and t["last"]>=t["o"] and cm["power"]>=1 and t["last"]>=mid
+        strong=t["last"]>t["o"] and t["last"]>mid and cm["power"]>=1.15 and vr>=1.3 and close_pos>=.60
+        if (breakout and cm["power"]>=1.05) or dry or strong:
+            pattern="شکست تاییدیه (SOS)" if breakout else ("تست بدون عرضه (Test)" if dry else "قدرت خریدار پس از سیگنال")
+            status="confirmed"; stop=sig["low"]
+    if not status:
+        if t["l"] < min(lows) and t["last"] > min(lows) and vr>=1.2 and close_pos>=.5:
+            pattern="اسپرینگ (Spring)"; status="wait"; stop=t["l"]
+        elif dlow<=40 and t["last"]<t["o"] and dlow<=12 and vr>=2.5 and close_pos>=.45:
+            pattern="تسلیم"; status="wait"
+        elif dlow<=40 and t["last"]<t["o"] and dlow<=12 and vr>=1.8 and cm["power"]>=1.15:
+            pattern="جذب/انباشت"; status="wait"
+        elif dlow<=40 and (dhigh20<=5 or dhigh60<=5) and vr>=1.8 and cm["power"]>=1.1 and cm["net_value"]>0 and close_pos>=.55:
+            pattern="جمع‌آوری روی مقاومت"; status="wait"
+    if not status: return None
+    return _signal("Wyckoff", pattern, status=status, stop=stop)
+
+def _breakout(h, t):
+    if len(h)<25 or t["v"]<=0: return None
+    closes=[b["c"] for b in h[:20] if b["c"]>0]
+    if len(closes)<20 or t["last"] < sum(closes)/20*.98: return None
+    recent=h[:30]
+    resistance=max((b["h"] for b in recent[4:] if b["h"]>0), default=0)
+    if not resistance: return None
+    touches=sum(1 for b in recent if resistance*.965<=b["h"]<=resistance*1.035)
+    if touches<2: return None
+    hi=max(b["h"] for b in h[:10]); lo=min(b["l"] for b in h[:10] if b["l"]>0)
+    if not lo or (hi-lo)/lo>.14: return None
+    vols=[b["v"] for b in h[:10] if b["v"]>0]
+    if not vols: return None
+    avg=sum(vols)/len(vols)
+    if t["last"]<resistance*1.005 or t["v"]<avg*1.15: return None
+    return _signal("Breakout", f"مقاومت {resistance:.0f} | لمس {touches} | حجم {t['v']/avg:.2f}x", resistance=resistance)
+
+def _zscore(h, t):
+    if len(h)<48: return None
+    closes=[b["c"] for b in h if b["c"]>0]
+    rets=[log(closes[i]/closes[i+1]) for i in range(len(closes)-1)]
+    if len(rets)<45: return None
+    def zratio(k):
+        x=rets[k:k+14]
+        if len(x)<14: return 0
+        m=sum(x)/14; var=sum(v*v for v in x)/14-m*m
+        return m/sqrt(var) if var>1e-8 else 0
+    vals=[zratio(k) for k in range(0, 45-14)]
+    cur=zratio(0)
+    if not vals: return None
+    av=sum(vals)/len(vals); sd=sqrt(sum((x-av)**2 for x in vals)/len(vals))
+    z=(cur-av)/sd if sd>.01 else 0
+    if z>2 and t["value"]>5e10 and t["last"]>t["y"]:
+        return _signal("Z-Score", f"شتاب غیرعادی بازده Z={z:.2f}", z=z)
     return None
 
+def _ichi_stoch(h, t):
+    if len(h)<35: return None
+    def midpoint(rows):
+        hh=max(x["h"] for x in rows); ll=min(x["l"] for x in rows)
+        return (hh+ll)/2
+    tenkan=midpoint(h[:9]); kijun=midpoint(h[:26])
+    hh=max(x["h"] for x in h[:14]); ll=min(x["l"] for x in h[:14])
+    k0=(t["last"]-ll)/(hh-ll)*100 if hh>ll else 50
+    hp=max(x["h"] for x in h[1:15]); lp=min(x["l"] for x in h[1:15])
+    k1=(h[1]["c"]-lp)/(hp-lp)*100 if hp>lp else 50
+    if t["last"]>kijun and tenkan>kijun and k0>k1 and k0<80 and t["last"]>h[1]["h"]:
+        return _signal("Ichimoku+Stochastic", "تأیید ایچیموکو، استوکستیک و شکست سقف روز قبل")
+    return None
 
-def fetch_money(code, latest_date):
-    if not _MONEY_STRATEGY:
-        return {}
-    data = _fetch_money_url(code, latest_date)
-    return data if data else {}
+def _explosive(h, t, cm):
+    if not cm["available"] or len(h)<22: return None
+    c=[b["c"] for b in h]
+    s10=sum(c[1:11])/10; s20=sum(c[1:21])/20
+    if t["last"]<=s10 or s10<=s20: return None
+    closes=list(reversed(c))
+    rsi=_rsi(closes,14)
+    if rsi is None or not 45<=rsi<=70: return None
+    hi=max(b["h"] for b in h[1:11]); lo=min(b["l"] for b in h[1:11])
+    if lo<=0 or (hi-lo)/lo>.12: return None
+    high20=max(b["h"] for b in h[1:21])
+    if not 0 <= (high20-t["last"])/high20 <= .06: return None
+    v20=[b["v"] for b in h[1:21] if b["v"]>0]
+    if not v20: return None
+    vr=t["v"]/(sum(v20)/len(v20))
+    if vr<.7: return None  # عمداً سقف 2x حذف شده تا شکست پرحجم حذف نشود
+    if cm["power"]<1.5: return None
+    return _signal("Explosive", f"قدرت خریدار {cm['power']:.2f} | نسبت حجم {vr:.2f}", power=cm["power"], volume_ratio=vr)
 
+def _w_bottom(h, t):
+    if len(h)<35 or t["last"]<=0 or t["last"]<t["o"]: return None
+    x=list(reversed(h[:60]))
+    highs=[b["h"] for b in x]; lows=[b["l"] for b in x]; closes=[b["c"] for b in x]
+    if len(x)<35: return None
+    maxh=max(highs); minl=min(lows)
+    if t["last"]>minl+(maxh-minl)*.5 or (maxh-t["l"])/maxh<.15: return None
+    avgvol=sum(b["v"] for b in x[-21:-1])/max(1,len(x[-21:-1]))
+    if avgvol<5000 or t["v"]<avgvol*.9: return None
+    def pivlow(i): return i>=2 and i<len(x)-1 and lows[i]<=lows[i-1] and lows[i]<=lows[i-2] and lows[i]<=lows[i+1]
+    def pivhigh(i): return i>=2 and i<len(x)-1 and highs[i]>=highs[i-1] and highs[i]>=highs[i-2] and highs[i]>=highs[i+1]
+    last=len(x)-1
+    b2s=[i for i in range(max(2,last-12),last) if pivlow(i)]
+    if not b2s: return None
+    i2=min(b2s,key=lambda i:lows[i]); ps=[i for i in range(max(2,i2-12),i2-1) if pivhigh(i)]
+    if not ps: return None
+    ip=max(ps,key=lambda i:highs[i]); b1s=[i for i in range(max(2,ip-18),ip-1) if pivlow(i)]
+    if not b1s: return None
+    i1=min(b1s,key=lambda i:lows[i]); b1,b2=lows[i1],lows[i2]; neck=highs[ip]
+    if i2-i1<6 or abs(b1-b2)/min(b1,b2)>.05 or (neck-b2)/b2<.05: return None
+    if t["last"]<neck*.995 or t["last"]>neck*1.05: return None
+    rsi=_rsi(closes,14)
+    if rsi is None or not 42<=rsi<=68: return None
+    base=min(b1,b2)
+    return _signal("W Bottom", f"گردن {neck:.0f} | هدف {neck+(neck-base)*.8:.0f} | حدضرر {base*.98:.0f}",
+                   neckline=neck, target=neck+(neck-base)*.8, stop=base*.98)
 
-def flow_score(fl, hist5):
-    if not fl:
-        return None
-    today = 0.6 * clamp((fl["ratio"] + 0.1) / 0.5) + 0.4 * clamp((fl["power"] - 0.8) / 1.7)
-    if hist5 is None:
-        return today
-    return 0.5 * today + 0.5 * clamp((hist5 + 0.1) / 0.5)
+def _inflection(h):
+    if len(h)<42: return None
+    # همان NMO -> MOM -> ACC -> JERK و EMA(3)، با تاریخچه مرتب‌شده قدیم به جدید
+    bars=list(reversed([b for b in h if b["last"]>0 and b["v"]>0]))
+    p=14; window=28
+    if len(bars)<42: return None
+    nmo=[]
+    for off in range(min(len(bars)-p-1,45)):
+        vals=[]
+        for x in range(off,off+window):
+            cp,op=bars[x]["last"],bars[x+p]["last"]
+            if cp>0 and op>0: vals.append((cp-op)/op*100)
+        if len(vals)<p: nmo.append(50); continue
+        cur=(bars[off]["last"]-bars[off+p]["last"])/bars[off+p]["last"]*100
+        mn,mx=min(vals),max(vals)
+        nmo.append((cur-mn)/(mx-mn)*100 if mx!=mn else 50)
+    mom=[nmo[i]-nmo[i+1] for i in range(len(nmo)-1)]
+    smooth=[sum(mom[i:i+3])/3 if i+3<=len(mom) else mom[i] for i in range(len(mom))]
+    acc=[smooth[i]-smooth[i+1] for i in range(len(smooth)-1)]
+    jerk=[acc[i]-acc[i+1] for i in range(len(acc)-1)]
+    if len(jerk)<2 or len(nmo)<3 or len(smooth)<3: return None
+    ema=[jerk[0]]; alpha=.5
+    for v in jerk[1:]: ema.append(alpha*v+(1-alpha)*ema[-1])
+    if ema[1]<-.0001 and ema[0]>.0001 and nmo[0]>45 and smooth[0]>0:
+        return _signal("Inflection", "عطف مثبت مومنتوم")
+    return None
 
+def _ichi_real(h, t, cm):
+    # ترجمه عملی بخش ایچیموکو/قدرت حقیقی؛ تشخیص کدبه‌کد تنها با داده معتبر.
+    if len(h)<35 or not cm["available"]: return None
+    tenkan=(max(b["h"] for b in h[:9])+min(b["l"] for b in h[:9]))/2
+    kijun=(max(b["h"] for b in h[:26])+min(b["l"] for b in h[:26]))/2
+    if t["last"]>kijun and tenkan>kijun and cm["power"]>=1.2 and cm["net_value"]>0:
+        return _signal("Ichimoku+Real", f"قدرت خریدار {cm['power']:.2f} | ورود پول حقیقی")
+    return None
 
-def board_score(b):
-    if not b.get("valid"):
-        return None
-    if b["queue_sell"]:
-        return 0.0
-    r = b["ratio"]
-    s = 1.0 if r >= 2 else 0.75 if r >= 1.3 else 0.5 if r >= 0.9 else 0.25 if r >= 0.6 else 0.05
-    p = b["per_order"]
-    return clamp(0.7 * s + 0.3 * (1.0 if p >= 1.5 else 0.6 if p >= 1 else 0.2))
+def _qm(h, t):
+    # QM: توالی سقف-کف-سقف-کف و برگشت به ناحیه QML؛ ATR و نسبت سود به زیان.
+    if len(h)<45: return None
+    x=list(reversed(h[:80])); tr=[]
+    for i in range(1,len(x)):
+        tr.append(max(x[i]["h"]-x[i]["l"],abs(x[i]["h"]-x[i-1]["c"]),abs(x[i]["l"]-x[i-1]["c"])))
+    atr=sum(tr[-14:])/min(14,len(tr)) if tr else 0
+    if atr<=0: return None
+    def sh(i): return i>=2 and i<len(x)-2 and x[i]["h"]>=max(x[i-2]["h"],x[i-1]["h"],x[i+1]["h"],x[i+2]["h"])
+    def sl(i): return i>=2 and i<len(x)-2 and x[i]["l"]<=min(x[i-2]["l"],x[i-1]["l"],x[i+1]["l"],x[i+2]["l"])
+    highs=[i for i in range(3,len(x)-3) if sh(i)]
+    lows=[i for i in range(3,len(x)-3) if sl(i)]
+    # جستجوی الگوی زمانی: low -> high -> lower low -> high؛ نقطه QML = low پیش از سقف دوم
+    for hh in reversed(highs[-10:]):
+        ll=[i for i in lows if i<hh]
+        if not ll: continue
+        l2=ll[-1]
+        h1s=[i for i in highs if i<l2]
+        if not h1s: continue
+        h1=h1s[-1]
+        l1s=[i for i in lows if i<h1]
+        if not l1s: continue
+        l1=l1s[-1]
+        if not (x[l2]["l"]<x[l1]["l"] and x[hh]["h"]>x[h1]["h"]): continue
+        qml=x[h1]["l"]; stop=x[l2]["l"]
+        if abs(t["last"]-qml)>atr*1.5 or t["last"]<=stop: continue
+        risk=t["last"]-stop
+        return _signal("Quasimodo", f"QML {qml:.0f} | حدضرر {stop:.0f} | هدف {t['last']+risk*2:.0f}",
+                       qml=qml, stop=stop, target=t["last"]+risk*2)
+    return None
 
+def _ascending_channel(h, t):
+    if len(h)<50: return None
+    x=list(reversed(h[:55]))
+    lows=[b["l"] for b in x]; highs=[b["h"] for b in x]
+    # pivot lows with 3 bars either side
+    piv=[i for i in range(3,len(x)-3) if lows[i]<=min(lows[i-3:i]) and lows[i]<min(lows[i+1:i+4])]
+    if len(piv)<2: return None
+    # older anchor and newer higher low
+    a,b=piv[-2],piv[-1]
+    if lows[b]<=lows[a]: return None
+    slope=(lows[b]-lows[a])/(b-a)
+    support=lows[b]+slope*(len(x)-1-b)
+    width=max(highs[i]-(lows[a]+slope*(i-a)) for i in range(a,b+1))
+    if support<=0 or width<support*.08: return None
+    pos=(t["last"]-support)/width
+    if 0<pos<.4 and t["last"]>lows[max(0,b-2)]:
+        return _signal("Ascending Channel", f"موقعیت {pos*100:.0f}% عرض کانال")
+    return None
 
-# ===================== بنیادی =====================
-def fetch_info(code):
-    try:
-        data = get_json(INFO_URL.format(code), retries=2, timeout=20)
-    except Exception:
-        return None
-    info = data.get("instrumentInfo") or {}
-    eps = info.get("eps") or {}
-    sec = info.get("sector") or {}
-    try:
-        days = 5 + int(code[-2:]) % 5
-    except ValueError:
-        days = 7
-    return {"ts": time.time(), "ttl": days * 86400, "sector": fa(sec.get("lSecVal")) or "نامشخص",
-            "eps_est": num(eps.get("estimatedEPS")), "eps_last": num(eps.get("epsValue")),
-            "sector_pe": num(eps.get("sectorPE")), "shares": num(info.get("zTitad"))}
+def _golden_support(h, t):
+    if len(h)<55: return None
+    x=list(reversed(h[:70])); lows=[b["l"] for b in x]; highs=[b["h"] for b in x]
+    piv=[i for i in range(4,len(x)-4) if lows[i]<=min(lows[i-3:i]) and lows[i]<min(lows[i+1:i+4])]
+    tops=[i for i in range(4,len(x)-4) if highs[i]>=max(highs[i-3:i]) and highs[i]>max(highs[i+1:i+4])]
+    best=None
+    for ai in piv:
+        if not 18<=len(x)-1-ai<=55: continue
+        for bi in piv:
+            if bi<=ai+5 or bi>ai+35 or lows[ai]<=lows[bi]: continue
+            slope=(lows[ai]-lows[bi])/(bi-ai)
+            if slope<=0: continue
+            support=lows[bi]+slope*(len(x)-1-bi)
+            rise=slope*20/support*100 if support else 0
+            if not 2<=rise<=25: continue
+            width=max((highs[j]-(lows[ai]+slope*(j-ai)) for j in range(ai,bi+1)),default=0)
+            wp=width/support*100 if support else 0
+            if not 7<=wp<=45: continue
+            touches=sum(1 for j in range(ai,bi+1) if abs(lows[j]-(lows[ai]+slope*(j-ai)))/(lows[ai]+slope*(j-ai))<=.025)
+            top_touch=sum(1 for j in tops if ai<j<bi and abs(highs[j]-(lows[ai]+slope*(j-ai)+width))/max(width,1)<=.22)
+            if touches>=2 and top_touch>=2:
+                score=touches*3+top_touch
+                if best is None or score>best[0]: best=(score,support,width,rise,touches)
+    if not best: return None
+    _,support,width,rise,touches=best
+    pos=(t["last"]-support)/width if width else 999
+    dist=(t["last"]-support)/support*100
+    if t["last"]<support*.982 or dist>5 or not 0<pos<=.38: return None
+    return _signal("Golden Support", f"حمایت {support:.0f} | فاصله {dist:.1f}% | لمس {touches}",
+                   support=support, distance_pct=dist)
 
-
-def refresh_info(codes, cache):
-    now = time.time()
-    todo = [c for c in codes if not (cache.get(c) and now - cache[c]["ts"] < cache[c]["ttl"])]
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        for code, ent in zip(todo, ex.map(fetch_info, todo)):
-            if ent:
-                cache[code] = ent
-
-
-def fund_metrics(ent, price):
-    if not ent:
-        return None
-    eps = ent["eps_est"] or ent["eps_last"]
-    if not eps:
-        return None
-    cap = price * ent["shares"] / 1e10 if ent["shares"] > 0 else None
-    if eps < 0:
-        return {"pe": None, "rel": None, "score": 0.05, "flag": "زیانده", "cap": cap}
-    pe = price / eps
-    spe = ent["sector_pe"]
-    if spe > 0:
-        rel = pe / spe
-        s = 1.0 if rel <= 0.7 else 0.75 if rel <= 1.0 else 0.45 if rel <= 1.4 else 0.15
-    else:
-        rel = None
-        s = 0.9 if pe <= 6 else 0.7 if pe <= 10 else 0.5 if pe <= 15 else 0.3 if pe <= 25 else 0.15
-    el, ee = ent["eps_last"], ent["eps_est"]
-    if el > 0 and ee > 0:
-        g = ee / el - 1
-        s += 0.15 if g >= 0.3 else 0.08 if g >= 0.1 else -0.15 if g < -0.1 else 0.0
-    return {"pe": pe, "rel": rel, "score": clamp(s), "flag": "", "cap": cap}
-
-
-# ===================== تحلیل یک نماد =====================
-def analyze_core(stock, rows, money_raw):
-    cd = candles_from_rows(rows, stock)
-    price = cd["c"][-1]
-    turnover = median(c * v for c, v in zip(cd["c"][-20:], cd["v"][-20:]))
-    if turnover < MIN_VALUE_RIAL:
-        raise Skip("illiquid")
-    S = compute_series(cd["c"], cd["h"], cd["l"], cd["v"])
-    i = len(cd["c"]) - 1
-    f = snapshot(S, i)
-    if not f:
-        raise Skip("insufficient_indicators")
-    flow = flow_metrics(money_raw, price)
-    setup = classify_setup(f, flow["ratio"] if flow else None)
-    return {"stock": stock, "symbol": stock["symbol"], "code": stock["code"], "price": price,
-            "dates": cd["d"], "closes": cd["c"], "data_date": cd["d"][-1], "adj_recent": cd["adj_recent"],
-            "f": f, "tech": tech_score(f), "setup": setup, "flow": flow,
-            "board": stock["board"], "plan": trade_plan(S, i, f, setup)}
-
-
-def analyze_stock(stock):
-    try:
-        data = get_json(HISTORY_URL.format(stock["code"]), retries=2, timeout=25)
-    except Exception as exc:
-        raise Skip("api_error") from exc
-    rows = extract_list(data, ["closingPriceDaily", "closingPriceDailyList"])
-    if not rows:
-        raise Skip("no_history")
-    latest = max((int(num(r.get("dEven"))) for r in rows if num(r.get("dEven")) > 0), default=0)
-    money_raw = fetch_money(stock["code"], latest)
-    return analyze_core(stock, rows, money_raw)
-
-
-# ===================== ترکیب نهایی =====================
-def finalize(results, info_cache, money_hist):
-    r60 = sorted(r["f"]["ret60"] for r in results)
-    r20 = sorted(r["f"]["ret20"] for r in results)
-    by_sector = {}
-    for r in results:
-        ent = info_cache.get(r["code"])
-        r["sector"] = ent["sector"] if ent else "نامشخص"
-        r["fund"] = fund_metrics(ent, r["price"])
-        r["rs"] = 0.5 * pct_rank(r60, r["f"]["ret60"]) + 0.5 * pct_rank(r20, r["f"]["ret20"])
-        h = [x[1] for x in money_hist.get(r["code"], [])][-5:]
-        r["flow5"] = mean(h) if len(h) >= 3 else None
-        by_sector.setdefault(r["sector"], []).append(r)
-
-    sectors = []
-    for name, rs_ in by_sector.items():
-        if name == "نامشخص" or len(rs_) < 3:
-            continue
-        mr = median(x["f"]["ret20"] for x in rs_)
-        flow_rows = [x for x in rs_ if x.get("flow")]
-        net_rial = sum(x["flow"]["net"] for x in flow_rows)
-        gross_rial = sum((x["flow"]["buy_vol"] + x["flow"]["sell_vol"]) * x["price"]
-                         for x in flow_rows)
-        positive = sum(1 for x in flow_rows if x["flow"]["net"] > 0)
-        avg_ratio = net_rial / gross_rial if gross_rial > 0 else 0.0
-        sectors.append({
-            "name": name, "ret20": mr, "flow": avg_ratio, "n": len(rs_),
-            "flow_n": len(flow_rows), "net_rial": net_rial,
-            "net_billion_toman": net_rial / 1e10,
-            "positive_pct": 100.0 * positive / len(flow_rows) if flow_rows else 0.0,
-            "members": rs_,
-        })
-    # رتبه‌بندی صنعت بر اساس خالص پول حقیقی تجمیعی؛ نه میانگین ساده نسبت نمادها
-    sectors.sort(key=lambda s: (s["net_rial"], s["positive_pct"], s["ret20"]), reverse=True)
-    hot = {s["name"]: s for s in sorted(
-        sectors, key=lambda x: (x["ret20"] + 20 * x["flow"]), reverse=True
-    )[:5]}
-
-    for r in results:
-        parts = {"tech": r["tech"], "flow": flow_score(r["flow"], r["flow5"]),
-                 "board": board_score(r["board"]), "fund": r["fund"]["score"] if r["fund"] else None,
-                 "rs": r["rs"]}
-        den = sum(WEIGHTS[k] for k, v in parts.items() if v is not None)
-        r["score"] = round(100 * sum(WEIGHTS[k] * v for k, v in parts.items() if v is not None) / den) if den else 0
-        r["coverage"] = sum(1 for v in parts.values() if v is not None)
-        s = hot.get(r["sector"])
-        f = r["f"]
-        r["laggard"] = bool(s and f["ret20"] < s["ret20"] - 3 and f["close"] > f["ema50"]
-                            and r["flow"] and r["flow"]["ratio"] > 0.1)
-
-    total = len(results)
-    flow_avail = sum(1 for r in results if r["flow"] is not None) / total if total else 0
-    board_avail = sum(1 for r in results if r["board"].get("valid")) / total if total else 0
-
-    # آستانهٔ پوشش تطبیقی — اگر ستون‌های کلیدی در دسترس نیستند، از سخت‌گیری بکاه
-    effective_min = MIN_COVERAGE
-    if flow_avail < 0.5 or board_avail < 0.5:
-        effective_min = 3
-    for r in results:
-        r["effective_min_cov"] = effective_min
-        r["cat"] = categorize(r)
-
-    # امتیاز نهایی هر نماد پس از محاسبه همه ستون‌ها آماده است؛ حالا بهترین‌های هر صنعت را تعیین کن.
-    for sector in sectors:
-        sector["best"] = sorted(
-            sector.pop("members", []),
-            key=lambda x: (
-                x["score"],
-                x["flow"]["net"] if x.get("flow") else -1e99,
-                x["tech"],
-            ),
-            reverse=True,
-        )[:3]
-
-    return sectors, {"flow_avail": flow_avail, "board_avail": board_avail,
-                     "effective_min": effective_min}
-
-
-def categorize(r):
-    b, st, stock = r["board"], r["setup"], r["stock"]
-    if b.get("queue_sell") or stock["limit_down"]:
-        return "SELLQ"
-    if b.get("queue_buy") or stock["limit_up"]:
-        return "QUEUE"
-    if st == "DOWN":
-        return "DOWN"
-
-    tp = r["plan"]
-    rr = None
-    if tp["resistance"] and tp["stop"] < tp["entry"]:
-        rr = (tp["resistance"] - tp["entry"]) / (tp["entry"] - tp["stop"])
-        r["rr"] = round(rr, 2)
-
-    flow_ok = r["flow"] is None or r["flow"]["ratio"] > -0.05
-    loss = bool(r["fund"] and r["fund"]["flag"] == "زیانده")
-    coverage_ok = r["coverage"] >= r.get("effective_min_cov", MIN_COVERAGE)
-    rr_ok = rr is not None and rr >= MIN_RR
-
-    if (st in ("BREAKOUT", "PULLBACK", "EARLY", "SQUEEZE")
-            and r["score"] >= CANDIDATE_SCORE
-            and flow_ok and not loss and coverage_ok and rr_ok):
-        return "CAND"
-
-    if st == "HOT" and r["score"] >= 60:
-        return "HOT_NEW" if r["f"].get("rsi_days_ob", 0) <= 4 else "HOT_OLD"
-
-    if r["score"] >= WATCH_SCORE and st != "NEUTRAL":
-        return "WATCH"
-    return "OTHER"
-
-
-# ===================== خودآزمایی =====================
-def backtest_samples(cd, step=3):
-    S = compute_series(cd["c"], cd["h"], cd["l"], cd["v"])
-    c, out, mh = cd["c"], [], max(HORIZONS)
-    for i in range(MIN_HISTORY, len(c) - mh - 1, step):
-        f = snapshot(S, i)
-        if not f:
-            continue
-        entry = c[i + 1]
-        out.append((tech_score(f) * 100, classify_setup(f),
-                    {h: pct(c[i + 1 + h], entry) for h in HORIZONS}))
-    return out
-
-
-def summarize(samples, keyfn, order):
-    groups = {}
-    for s in samples:
-        groups.setdefault(keyfn(s), []).append(s)
-    lines = []
-    for k in order:
-        g = groups.get(k)
-        if not g or len(g) < 30:
-            continue
-        r10 = [x[2][10] for x in g]
-        r20 = [x[2][20] for x in g]
-        lines.append(f"{k}: n={len(g)} | ۱۰روزه میانگین {mean(r10):+.1f}% (میانه {median(r10):+.1f}%) "
-                     f"برد {100 * sum(1 for x in r10 if x > 0) / len(r10):.0f}% | ۲۰روزه {mean(r20):+.1f}%")
-    return lines
-
-
-def score_bucket(s):
-    x = s[0]
-    return "<45" if x < 45 else "45-55" if x < 55 else "55-65" if x < 65 else "65-75" if x < 75 else "75+"
-
-
-def run_backtest(limit=250):
-    uni = build_universe(fetch_market(board=False))[:limit]
-    logging.info("BACKTEST روی %s نماد", len(uni))
-
-    def load(stock):
+def evaluate_combined(history, today, client_type=None):
+    """Run all eleven modules and return independent A/B/C/D candidate lanes."""
+    h=[_bar(r) for r in history if isinstance(r,dict)]
+    h=[b for b in h if _valid(b)]
+    h.sort(key=lambda b: b.get("date",0), reverse=True)  # API usually newest first
+    t=_bar(today)
+    if len(h)<CFG["min_history"] or t["last"]<=0 or t["h"]<=t["l"]:
+        return {"eligible":False,"reason":"insufficient_or_invalid_data",
+                "lanes":{"A_bottom_hunter":[],"B_movement_start":[],"C_trend_continuation":[],"D_corporate_event":[]}}
+    if t["value"]<CFG["min_value"] or t["trades"]<CFG["min_trades"]:
+        return {"eligible":False,"reason":"minimum_market_activity_not_met",
+                "lanes":{"A_bottom_hunter":[],"B_movement_start":[],"C_trend_continuation":[],"D_corporate_event":[]}}
+    cm=client_metrics(client_type,t["last"])
+    tests=[
+        ("wyckoff",_wyckoff, (h,t,cm), "A"),
+        ("breakout",_breakout,(h,t),"B"),
+        ("zscore",_zscore,(h,t),"B"),
+        ("ichi_real",_ichi_real,(h,t,cm),"C"),
+        ("qm",_qm,(h,t),"A"),
+        ("ichi_stoch",_ichi_stoch,(h,t),"C"),
+        ("explosive",_explosive,(h,t,cm),"C"),
+        ("w_bottom",_w_bottom,(h,t),"A"),
+        ("inflection",_inflection,(h,),"B"),
+        ("asc_channel",_ascending_channel,(h,t),"C"),
+        ("golden_support",_golden_support,(h,t),"A"),
+    ]
+    lanes={"A_bottom_hunter":[],"B_movement_start":[],"C_trend_continuation":[],"D_corporate_event":[]}
+    lane_key={"A":"A_bottom_hunter","B":"B_movement_start","C":"C_trend_continuation"}
+    errors=[]
+    for key,fn,args,lane in tests:
         try:
-            data = get_json(HISTORY_URL.format(stock["code"]), retries=2, timeout=25)
-            return candles_from_rows(extract_list(data, ["closingPriceDaily", "closingPriceDailyList"]))
-        except Exception:
-            return None
-
-    samples = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        for cd in ex.map(load, uni):
-            if cd:
-                samples.extend(backtest_samples(cd))
-    if not samples:
-        return "بک‌تست: داده کافی نبود."
-    base10 = mean(x[2][10] for x in samples)
-    lines = ["🧪 خودآزمایی (فقط ستون فنی، روی قیمت تعدیل‌شده)",
-             f"نمونه‌ها: {len(samples)} | میانگین پایه همه‌ی روزها: ۱۰روزه {base10:+.1f}%", "", "به تفکیک امتیاز:"]
-    lines += summarize(samples, score_bucket, ["<45", "45-55", "55-65", "65-75", "75+"])
-    lines += ["", "به تفکیک الگو:"]
-    lines += summarize(samples, lambda s: s[1],
-                       ["BREAKOUT", "PULLBACK", "EARLY", "SQUEEZE", "TREND", "HOT", "NEUTRAL", "DOWN"])
-    return "\n".join(lines)
-
-
-def log_and_evaluate_signals(results, data_date):
-    sigs = load_state("signals.json", [])
-    known = {(s["date"], s["code"]) for s in sigs}
-    for r in results:
-        if r["cat"] == "CAND" and (data_date, r["code"]) not in known:
-            sigs.append({"date": data_date, "code": r["code"], "symbol": r["symbol"],
-                         "setup": r["setup"], "score": r["score"]})
-    sigs = sigs[-600:]
-    by_code = {r["code"]: r for r in results}
-    out = {5: [], 10: []}
-    for s in sigs:
-        r = by_code.get(s["code"])
-        if not r or s["date"] not in r["dates"]:
-            continue
-        j = r["dates"].index(s["date"])
-        for h in out:
-            if j + 1 + h < len(r["closes"]):
-                out[h].append(pct(r["closes"][j + 1 + h], r["closes"][j + 1]))
-    save_state("signals.json", sigs)
-    lines = []
-    for h, rets in out.items():
-        if len(rets) >= 5:
-            win = 100 * sum(1 for x in rets if x > 0) / len(rets)
-            lines.append(f"سیگنال‌های قبلی، {h} روز بعد: n={len(rets)} | میانگین {mean(rets):+.1f}% | برد {win:.0f}%")
-    return lines
-
-
-# ===================== گزارش =====================
-def warn_stale(data_date, market_active, now=None):
-    if not market_active:
-        return ""
-    now = now or datetime.now(TZ)
-    today = int(now.strftime("%Y%m%d"))
-    if data_date < today and now.weekday() in TRADING_WEEKDAYS and now.hour >= 13:
-        return f"⚠️ تاریخچه تا {jdate(data_date)} — آخرین جلسه {jdate(today)} است (CDN lag)"
-    return ""
-
-
-def fmt_item(rank, r):
-    f, fl, b, fu, tp = r["f"], r["flow"], r["board"], r["fund"], r["plan"]
-    L = [f"🔹 {rank}. {r['symbol']} | {r['sector']} | {r['score']}/100 | {SETUP_FA[r['setup']]}"]
-    L.append(f"💵 {r['price']:,.0f} | RSI {f['rsi']:.0f} | حجم ×{f['vr']:.1f} | سوپرترند {'↑' if f['trend'] == 1 else '↓'}")
-    parts = []
-    if fl:
-        s = f"💰 حقیقی {fl['ratio']:+.2f}"
-        if r["flow5"] is not None:
-            s += f" (۵روزه {r['flow5']:+.2f})"
-        parts.append(s + f" قدرت {fl['power']:.1f}")
-    if b.get("valid"):
-        parts.append(f"📋 تابلو {b['ratio']:.1f}×")
-    if fu and fu["pe"]:
-        s = f"📚 P/E {fu['pe']:.1f}"
-        if fu["rel"]:
-            s += f" ({fu['rel']:.1f}× صنعت)"
-        parts.append(s)
-    elif fu:
-        parts.append("📚 " + fu["flag"])
-    if parts:
-        L.append(" | ".join(parts))
-    if tp["trigger"]:
-        L.append("🎯 " + tp["trigger"])
-    s = f"🛑 {tp['stop']:,.0f} (-{tp['risk_pct']:.1f}%)"
-    s += f" | مقاومت {tp['resistance']:,.0f}" if tp["resistance"] else " | بدون مقاومت ۱۲۰روزه"
-    if r.get("rr") is not None:
-        s += f" | R/R {r['rr']:.1f}"
-    L.append(s + f" | ۲R {tp['t2']:,.0f}")
-    flags = []
-    if r["laggard"]:
-        flags.append("🐢 جامانده در صنعت داغ")
-    if r["adj_recent"]:
-        flags.append("⚠️ تعدیل قیمت اخیر")
-    if r["coverage"] < MIN_COVERAGE:
-        flags.append(f"ℹ️ پوشش {r['coverage']}/۵")
-    if flags:
-        L.append(" | ".join(flags))
-    return "\n".join(L)
-
-
-def build_report(results, meta, sectors, self_test):
-    cats = {}
-    for r in results:
-        cats.setdefault(r["cat"], []).append(r)
-    cnt = {k: len(cats.get(k, [])) for k in
-           ("CAND", "HOT_NEW", "HOT_OLD", "WATCH", "QUEUE", "SELLQ", "DOWN", "OTHER")}
-    for k in cats:
-        cats[k].sort(key=lambda x: x["score"], reverse=True)
-
-    L = ["🧠 بورس‌یار v7.2", "━━━━━━━━━━━━━━━━━━",
-         f"📅 داده تا: {jdate(meta['data_date'])} | اجرا: {datetime.now(TZ):%H:%M}",
-         f"🔍 بازار {meta['market']} | واجد {meta['universe']} | تحلیل {len(results)} | "
-         f"کم‌نقد {meta.get('illiquid', 0)} | ناموفق {meta['failed']}",
-         "پوشش: فنی ✅ | پول %d | تابلو %d | بنیادی %d" % (
-             sum(1 for r in results if r["flow"]), sum(1 for r in results if r["board"].get("valid")),
-             sum(1 for r in results if r["fund"])), "",
-         f"🟢 کاندید {cnt['CAND']} | 🔥 قوی {cnt['HOT_NEW'] + cnt['HOT_OLD']} "
-         f"(تازه {cnt['HOT_NEW']}) | 👀 تحت نظر {cnt['WATCH']}",
-         f"🚪 صف خرید {cnt['QUEUE']} | ⛔ صف فروش {cnt['SELLQ']} | 🔻 نزولی {cnt['DOWN']} | ⚪ بقیه {cnt['OTHER']}"]
-
-    if not meta.get("active", True):
-        L.insert(4, "ℹ️ بازار بسته؛ تحلیل روی آخرین جلسهٔ معاملاتی.")
-    if not _MONEY_STRATEGY:
-        L.insert(4, "ℹ️ ستون پول حقیقی در دسترس نیست — وزن سایر ستون‌ها نرمال شد.")
-    if meta.get("effective_min", MIN_COVERAGE) < MIN_COVERAGE:
-        L.insert(4, f"ℹ️ آستانهٔ پوشش به {meta['effective_min']} کاهش یافت.")
-    stale = warn_stale(meta["data_date"], meta.get("active", True))
-    if stale:
-        L.insert(4, stale)
-    if sectors:
-        L.append("🏭 رتبه‌بندی صنایع بر اساس خالص ورود پول حقیقی")
-        L.append("ℹ️ مبالغ به میلیارد تومان؛ فقط نمادهای تحلیل‌شده و دارای داده پول حقیقی")
-        for i, s in enumerate(sectors[:5], 1):
-            L.append(
-                f"{i}) {s['name']} | خالص پول {s['net_billion_toman']:+,.1f} "
-                f"میلیارد تومان | نمادهای مثبت {s['positive_pct']:.0f}% "
-                f"| پوشش پول {s['flow_n']}/{s['n']} | بازده میانه ۲۰روزه {s['ret20']:+.1f}%"
-            )
-            if s["best"]:
-                best = s["best"][0]
-                flow_text = (f" | خالص حقیقی {best['flow']['net'] / 1e10:+,.2f} میلیارد تومان"
-                             if best.get("flow") else " | داده پول حقیقی ناموجود")
-                L.append(
-                    f"   نماد با امتیاز تحلیلی بالاتر: {best['symbol']} "
-                    f"({best['score']}/100){flow_text}"
-                )
-        L.append("⚠️ این رتبه‌بندی گزارش داده است، نه توصیه خرید یا فروش.")
-    L.append("━━━━━━━━━━━━━━━━━━")
-
-    if cats.get("CAND"):
-        L.append("🏆 کاندیدها (با شرط ورود):\n")
-        L += [fmt_item(i, r) + "\n" + "─" * 14 for i, r in enumerate(cats["CAND"][:8], 1)]
-    else:
-        L.append("🔍 کاندید معتبر امروز صفر است.")
-        near = [r for r in cats.get("WATCH", []) if r.get("rr") and r["rr"] >= 1.0][:5]
-        if near:
-            L.append("\n👀 نزدیک‌ترین‌ها (تأیید کامل ندارند):")
-            for r in near:
-                L.append(f"• {r['symbol']} {r['score']}/100 · {SETUP_FA[r['setup']]} · "
-                         f"R/R {r['rr']:.1f} · پوشش {r['coverage']}/۵")
-
-    if cats.get("HOT_NEW") or cats.get("HOT_OLD"):
-        L.append("\n🔥 قوی (فقط پولبک):")
-        for r in cats.get("HOT_NEW", [])[:6]:
-            L.append(f"• 🆕 {r['symbol']} {r['score']}/100 RSI {r['f']['rsi']:.0f} "
-                     f"(اشباع {r['f']['rsi_days_ob']} روز)")
-        for r in cats.get("HOT_OLD", [])[:4]:
-            L.append(f"• 💤 {r['symbol']} {r['score']}/100 RSI {r['f']['rsi']:.0f} "
-                     f"(اشباع {r['f']['rsi_days_ob']} روز)")
-
-    lag = [r for r in results if r["laggard"] and r["cat"] in ("CAND", "WATCH")][:5]
-    if lag:
-        L.append("\n🐢 جامانده‌ها: " + "، ".join(r["symbol"] for r in lag))
-    if cats.get("QUEUE"):
-        L.append("\n🚪 صف/سقف خرید: " + "، ".join(r["symbol"] for r in cats["QUEUE"][:10]))
-    if self_test:
-        L += ["\n🧪 خودآزمایی:"] + self_test
-    L += ["━━━━━━━━━━━━━━━━━━", f"⏱ {meta['elapsed']:.0f} ثانیه"]
-    return "\n".join(L)
-
-
-# ===================== عیب‌یابی =====================
-def debug_fields():
-    rows = fetch_market(board=True)
-    print(f"market rows: {len(rows)}")
-    if not rows:
-        return
-    r = rows[0]
-    print("market keys:", sorted(r.keys()))
-    bl = next((x.get("blDs") for x in rows if x.get("blDs")), None)
-    print("blDs:", bl[:1] if bl else "خالی")
-
-    code = get_text(r, ["insCode"])
-    h = extract_list(get_json(HISTORY_URL.format(code)), ["closingPriceDaily", "closingPriceDailyList"])
-    print("history keys:", sorted(h[-1].keys()) if h else "خالی")
-    print("info keys:", sorted((get_json(INFO_URL.format(code)).get("instrumentInfo") or {}).keys()))
-
-    print("\n" + "=" * 60)
-    print("پول حقیقی — تشخیص استراتژی:")
-    equity = [x for x in rows if isinstance(x, dict) and is_equity(
-        x, fa(get_text(x, ["lVal18AFC"])), fa(get_text(x, ["lVal30"])))]
-    top3 = sorted(equity, key=lambda x: num(x.get("qTotCap")), reverse=True)[:3]
-
-    samples = []
-    for row in top3:
-        c = get_text(row, ["insCode"])
-        sym = fa(get_text(row, ["lVal18AFC"]))
-        try:
-            hh = extract_list(get_json(HISTORY_URL.format(c)),
-                              ["closingPriceDaily", "closingPriceDailyList"])
-            latest = max((int(num(x.get("dEven"))) for x in hh if num(x.get("dEven")) > 0), default=0) if hh else 0
-            samples.append((c, latest))
-            print(f"  {sym}: code={c}, latest={latest}, history={len(hh)}")
-        except Exception as e:
-            print(f"  {sym}: history error: {e}")
-
-    if not samples:
-        print("نمونه‌ای برای تشخیص پیدا نشد.")
-        return
-
-    print("\nتست همهٔ URLها روی نمونه اول:")
-    c0, latest0 = samples[0]
-    for s_name, template in MONEY_URL_TEMPLATES.items():
-        url = template.format(code=c0, latest=latest0)
-        try:
-            raw = get_json(url, retries=1, timeout=8)
-            parsed = _parse_client_type(raw)
-            if parsed:
-                print(f"  [{s_name}] ✅ keys: {sorted(parsed.keys())[:8]}")
-                fm = flow_metrics(parsed, 1000)
-                print(f"           flow_metrics: {fm}")
-            else:
-                print(f"  [{s_name}] ⚠️ پاسخ ۲۰۰ ولی clientType خالی")
-        except Exception as e:
-            print(f"  [{s_name}] ❌ {type(e).__name__}: {str(e)[:80]}")
-
-    print("\nاجرای detect_money_strategy:")
-    detected = detect_money_strategy(samples)
-    print(f"  نتیجه: {detected or 'هیچ استراتژی‌ای کار نکرد'}")
-
-
-# ===================== اجرا =====================
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--dry", action="store_true")
-    ap.add_argument("--backtest", action="store_true")
-    ap.add_argument("--fields", action="store_true")
-    args = ap.parse_args()
-    t0 = time.time()
-
-    if args.fields:
-        try:
-            debug_fields()
+            result=fn(*args)
+            if result:
+                result["weight"]=CFG["weights"][key]
+                lanes[lane_key[lane]].append(result)
         except Exception as exc:
-            print(f"خطا در عیب‌یابی: {exc}")
-        return
-
-    if args.backtest:
-        try:
-            text = run_backtest()
-            print(text)
-            if not args.dry:
-                send_bale(text)
-        except Exception as exc:
-            logging.error("backtest error: %s", exc)
-        return
-
-    try:
-        market = fetch_market(board=True)
-    except Exception as exc:
-        logging.error("market fetch: %s", exc)
-        market = []
-
-    if not market:
-        msg = "❌ پاسخ بازار TSETMC خالی است."
-        logging.error(msg)
-        if not args.dry:
-            send_bale(msg)
-        sys.exit(1)
-
-    stats = {}
-    try:
-        universe = build_universe(market, stats)
-    except Exception as exc:
-        logging.error("universe: %s", exc)
-        universe = []
-
-    logging.info("UNIVERSE: %s", stats)
-    scan = universe[:MAX_SCAN if stats.get("market_active") else MAX_SCAN_CLOSED]
-    if not scan:
-        diag = json.dumps(stats, ensure_ascii=False)
-        if not args.dry:
-            send_bale("⚠️ هیچ سهمی از فیلتر عبور نکرد.\n" + diag)
-        logging.error("no stocks: %s", diag)
-        sys.exit(1)
-
-    # تشخیص استراتژی پول حقیقی (یک‌بار با ۳ سهم نقدشونده)
-    detection_samples = []
-    for stock in scan[:3]:
-        try:
-            data = get_json(HISTORY_URL.format(stock["code"]), retries=1, timeout=10)
-            h = extract_list(data, ["closingPriceDaily", "closingPriceDailyList"])
-            if h:
-                latest = max((int(num(r.get("dEven"))) for r in h if num(r.get("dEven")) > 0), default=0)
-                if latest:
-                    detection_samples.append((stock["code"], latest))
-        except Exception:
-            continue
-    if detection_samples:
-        try:
-            detect_money_strategy(detection_samples)
-        except Exception as exc:
-            logging.warning("money detection error: %s", exc)
-    else:
-        logging.warning("money flow: نمونه‌ای برای تشخیص پیدا نشد")
-
-    # اسکن موازی
-    results, fails = [], {}
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-            futs = [ex.submit(analyze_stock, s) for s in scan]
-            for fu in concurrent.futures.as_completed(futs):
-                try:
-                    results.append(fu.result())
-                except Skip as e:
-                    fails[e.reason] = fails.get(e.reason, 0) + 1
-                except Exception as e:
-                    logging.warning("analysis: %s", e)
-                    fails["error"] = fails.get("error", 0) + 1
-    except Exception as exc:
-        logging.error("executor error: %s", exc)
-
-    if not results:
-        msg = "⚠️ هیچ نمادی تحلیل نشد."
-        logging.error(msg)
-        if not args.dry:
-            send_bale(msg)
-        sys.exit(1)
-
-    info_cache = load_state("info_cache.json", {})
-    try:
-        refresh_info([r["code"] for r in results], info_cache)
-    except Exception as exc:
-        logging.warning("info refresh: %s", exc)
-
-    money_hist = load_state("money_hist.json", {})
-    try:
-        sectors, diag = finalize(results, info_cache, money_hist)
-    except Exception as exc:
-        logging.error("finalize error: %s", exc)
-        sectors, diag = [], {"flow_avail": 0, "board_avail": 0, "effective_min": MIN_COVERAGE}
-
-    data_date = max(r["data_date"] for r in results)
-    for r in results:
-        if r["flow"]:
-            hist = money_hist.setdefault(r["code"], [])
-            if not hist or hist[-1][0] != data_date:
-                hist.append([data_date, round(r["flow"]["ratio"], 4)])
-            money_hist[r["code"]] = hist[-20:]
-
-    try:
-        self_test = log_and_evaluate_signals(results, data_date)
-    except Exception as exc:
-        logging.warning("signal log: %s", exc)
-        self_test = []
-
-    save_state("money_hist.json", money_hist)
-    save_state("info_cache.json", info_cache)
-
-    meta = {"data_date": data_date, "market": len(market), "universe": len(universe),
-            "failed": sum(v for k, v in fails.items() if k != "illiquid"),
-            "illiquid": fails.get("illiquid", 0), "active": stats.get("market_active", True),
-            "effective_min": diag.get("effective_min", MIN_COVERAGE),
-            "elapsed": time.time() - t0}
-
-    try:
-        text = build_report(results, meta, sectors, self_test)
-    except Exception as exc:
-        logging.error("report build: %s", exc)
-        text = f"⚠️ خطا در ساخت گزارش: {exc}"
-
-    print(text)
-    if not args.dry and not send_bale(text):
-        logging.error("BALE SEND FAILED")
-
-
-if __name__ == "__main__":
-    main()
+            errors.append({"module":key,"error":str(exc)})
+    lows=[b["l"] for b in h[:60] if b["l"]>0]
+    low60=min(lows+[t["l"]]) if lows else t["l"]
+    dist=(t["last"]-low60)/low60*100 if low60 else None
+    for lane,items in lanes.items():
+        items.sort(key=lambda z:z["weight"],reverse=True)
+    return {
+        "eligible":True,"price":t["last"],"distance_from_60d_low_pct":round(dist,2) if dist is not None else None,
+        "real_money":cm,"lanes":lanes,"module_errors":errors,
+        "module_hits":sum(len(v) for v in lanes.values()),
+        "note":"Laneها مستقل‌اند؛ هیچ شرط MIN_HITS مشترکی بین مسیرها اعمال نمی‌شود."
+}
+      
