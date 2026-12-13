@@ -31,8 +31,8 @@ HEADERS = {
     "Referer": "https://www.tsetmc.com/",
 }
 TIMEOUT = 22
-MAX_WORKERS = 8
-MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "250"))
+MAX_WORKERS = 6
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "900"))
 HISTORY_LIMIT = 60
 BALE_TOKEN = os.getenv("BALE_TOKEN", "").strip()
 BALE_CHAT_ID = os.getenv("BALE_CHAT_ID", "").strip()
@@ -266,7 +266,7 @@ def analyze_candidates(candidates: list[dict], clients: dict[str, dict]):
 def format_message(results: list[dict], total: int, elapsed: float, errors: list):
     lines = [
         "🔎 بورس‌یار | گزارش شکار سهام",
-        f"نمادهای دریافتی بازار: {total}",
+        f"نمادهای انتخاب‌شده برای بررسی: {total}",
         f"نمادهای تحلیل‌شده واجد شرایط: {len(results)}",
         f"زمان پردازش: {elapsed:.1f} ثانیه",
         f"خطا/داده ناقص: {len(errors)}",
