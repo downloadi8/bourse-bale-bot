@@ -204,7 +204,7 @@ def load_equity_universe() -> tuple[list[dict], int]:
 
 
 def select_candidates(rows: list[dict], universe: list[dict]):
-    """Match TSETMC market-watch rows ONLY against the fixed validated universe."""
+    """Queue every active reference symbol; live market data is optional."""
     market_by_code = {}
     for raw in rows:
         if isinstance(raw, dict):
@@ -215,32 +215,31 @@ def select_candidates(rows: list[dict], universe: list[dict]):
     candidates = []
     matched = 0
     missing_market = 0
-    no_live_trade_data = 0
+    live_data_available = 0
 
     for ref in universe:
         code = str(ref.get("insCode", "")).strip()
         raw = market_by_code.get(code)
-        if not raw:
+        if raw:
+            matched += 1
+            row = normalize_market_row(raw)
+            value = number(row, "qTotCap")
+            volume = number(row, "qTotTran5J")
+            last = number(row, "pDrCotVal", "pClosing")
+            live_ok = value > 0 and volume > 0 and last > 0
+            if live_ok:
+                live_data_available += 1
+            row["_live_data_valid"] = live_ok
+        else:
             missing_market += 1
-            continue
-        matched += 1
-        row = normalize_market_row(raw)
-        value = number(row, "qTotCap")
-        volume = number(row, "qTotTran5J")
-        last = number(row, "pDrCotVal", "pClosing")
-        # A share remains in the universe even when it is temporarily suspended.
-        # It is sent for history analysis only when today's market-watch data is usable.
-        if value <= 0 or volume <= 0 or last <= 0:
-            no_live_trade_data += 1
-            continue
-        row["pDrCotVal"] = last
+            row = {"_live_data_valid": False}
+
         row["_symbol"] = str(ref.get("symbol", "")).strip()
         row["_inscode"] = code
         row["_segment"] = str(ref.get("segment", "")).strip()
         candidates.append(row)
 
-    candidates.sort(key=lambda x: number(x, "qTotCap"), reverse=True)
-    return candidates[:MAX_SYMBOLS], matched, missing_market, no_live_trade_data
+    return candidates[:MAX_SYMBOLS], matched, missing_market, live_data_available
 
 def client_type_map() -> dict[str, dict]:
     try:
@@ -275,27 +274,55 @@ def fetch_symbol_data(row: dict, clients: dict[str, dict]):
     code = row["_inscode"]
     hist = fetch_history(code)
     if len(hist) < 25:
-        return row, hist, None, "تاریخچه کمتر از ۲۵ روز"
-    client = clients.get(code)
-    return row, hist, client, None
+        return row, hist, None, None, "تاریخچه کمتر از ۲۵ روز"
 
+    # During trading, use valid live market-watch data. When the market is
+    # closed, suspended, or the live row is absent/zero, use the newest
+    # valid daily candle returned by TSETMC history.
+    if row.get("_live_data_valid"):
+        today = normalize_market_row(row)
+        source = "داده زنده TSETMC"
+        client = clients.get(code)
+    else:
+        latest = normalize_market_row(hist[0])
+        today = latest
+        source = "آخرین سابقه تاریخی"
+        client = None  # Do not mix undated client-flow data with an older candle.
+
+    last = number(today, "pDrCotVal", "pClosing")
+    if last <= 0:
+        return row, hist, None, None, "آخرین کندل فاقد قیمت معتبر"
+
+    today["_data_source"] = source
+    today["_data_date"] = (
+        today.get("dEven") or today.get("DEven") or
+        today.get("date") or today.get("dateTime") or "نامشخص"
+    )
+    return row, hist, client, today, None
 
 def analyze_candidates(candidates: list[dict], clients: dict[str, dict]):
     results = []
     errors = []
+    source_counts = {"داده زنده TSETMC": 0, "آخرین سابقه تاریخی": 0}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = {pool.submit(fetch_symbol_data, row, clients): row for row in candidates}
         for future in as_completed(futures):
             row = futures[future]
             try:
-                market_row, history, client, err = future.result()
+                market_row, history, client, today, err = future.result()
                 if err:
                     errors.append((row["_symbol"], err))
                     continue
-                result = evaluate_combined(history, market_row, client)
+                source_counts[today.get("_data_source", "نامشخص")] = (
+                    source_counts.get(today.get("_data_source", "نامشخص"), 0) + 1
+                )
+                result = evaluate_combined(history, today, client)
                 if result.get("eligible"):
                     result["symbol"] = row["_symbol"]
                     result["insCode"] = row["_inscode"]
+                    result["segment"] = row.get("_segment", "")
+                    result["data_source"] = today.get("_data_source", "نامشخص")
+                    result["data_date"] = today.get("_data_date", "نامشخص")
                     results.append(result)
             except Exception as exc:
                 errors.append((row["_symbol"], str(exc)))
@@ -306,8 +333,7 @@ def analyze_candidates(candidates: list[dict], clients: dict[str, dict]):
         ),
         reverse=True,
     )
-    return results, errors
-
+    return results, errors, source_counts
 
 def format_message(results: list[dict], total: int, elapsed: float, errors: list):
     lines = [
@@ -315,6 +341,8 @@ def format_message(results: list[dict], total: int, elapsed: float, errors: list
         f"نمادهای انتخاب‌شده برای بررسی: {total}",
         f"نمادهای تحلیل‌شده واجد شرایط: {len(results)}",
         f"زمان پردازش: {elapsed:.1f} ثانیه",
+        f"استفاده از داده زنده: {sum(1 for x in results if x.get('data_source') == 'داده زنده TSETMC')}",
+        f"استفاده از آخرین سابقه تاریخی: {sum(1 for x in results if x.get('data_source') == 'آخرین سابقه تاریخی')}",
         f"خطا/داده ناقص: {len(errors)}",
         "━━━━━━━━━━━━━━━━━━",
     ]
@@ -322,6 +350,7 @@ def format_message(results: list[dict], total: int, elapsed: float, errors: list
         lines.append("در این اجرا نمادی با شروط اولیه و سیگنال قابل گزارش پیدا نشد.")
     for item in results[:25]:
         lines.append(f"\n📌 {item['symbol']} | قیمت: {item.get('price', 0):,.0f}")
+        lines.append(f"منبع داده: {item.get('data_source', 'نامشخص')} | تاریخ داده: {item.get('data_date', 'نامشخص')}")
         lines.append(f"فاصله از کف ۶۰روزه: {item.get('distance_from_60d_low_pct', 0)}٪")
         lanes = item.get("lanes", {})
         labels = {
@@ -393,31 +422,21 @@ def main():
 
     universe, universe_total = load_equity_universe()
     LOG.info("۲) فایل مرجع بارگذاری شد: %d سهم اصلی؛ %d فعال.", universe_total, len(universe))
-    candidates, matched_count, missing_market, no_live_data = select_candidates(rows, universe)
+    candidates, matched_count, missing_market, live_data_count = select_candidates(rows, universe)
     LOG.info(
-        "۳) تطبیق با TSETMC: %d از %d نماد؛ بدون رکورد بازار: %d؛ فاقد داده معاملاتی امروز: %d؛ آماده تحلیل: %d.",
-        matched_count, len(universe), missing_market, no_live_data, len(candidates)
+        "۳) فهرست تحلیل: %d سهم فعال؛ تطبیق با دیده‌بان: %d؛ بدون رکورد بازار: %d؛ دارای داده معاملاتی زنده: %d؛ ارسال‌شده برای بررسی تاریخچه: %d.",
+        len(universe), matched_count, missing_market, live_data_count, len(candidates)
     )
-    if not candidates:
-        message = (
-            "⚠️ بورس‌یار | گزارش اجرای ناموفق\n"
-            f"فهرست مرجع: {universe_total} سهم اصلی (فعال: {len(universe)})\n"
-            f"داده خام TSETMC: {len(rows)} ردیف\n"
-            f"تطبیق موفق با کد معاملاتی: {matched_count}\n"
-            f"بدون رکورد در دیده‌بان: {missing_market}\n"
-            f"فاقد قیمت/حجم/ارزش معتبر امروز: {no_live_data}\n"
-            "امروز هیچ نمادی برای دریافت تاریخچه و تحلیل آماده نبود.\n"
-            "گزارش تشخیصی در GitHub Actions ثبت شده است."
-        )
-        LOG.error("هیچ نامزد فعالی باقی نماند؛ ارسال گزارش خطا به بله...")
-        send_bale(message)
-        LOG.info("گزارش نبود نماد فعال به بله ارسال شد.")
-        return
 
     LOG.info("۳) دریافت اطلاعات حقیقی/حقوقی به‌صورت گروهی...")
     clients = client_type_map()
     LOG.info("۴) دریافت تاریخچه و اجرای ۱۱ ماژول تحلیل با %d کارگر...", MAX_WORKERS)
-    results, errors = analyze_candidates(candidates, clients)
+    results, errors, source_counts = analyze_candidates(candidates, clients)
+    LOG.info(
+        "منبع داده تحلیل: زنده=%d | آخرین سابقه تاریخی=%d",
+        source_counts.get("داده زنده TSETMC", 0),
+        source_counts.get("آخرین سابقه تاریخی", 0)
+    )
 
     elapsed = time.time() - started
     message = format_message(results, len(candidates), elapsed, errors)
