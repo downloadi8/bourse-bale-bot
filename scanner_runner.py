@@ -195,11 +195,14 @@ def select_candidates(rows: list[dict]) -> list[dict]:
         row = normalize_market_row(raw)
         value = number(row, "qTotCap")
         trades = number(row, "zTotTran")
-        last = number(row, "pDrCotVal")
-        high = number(row, "priceMax")
-        low = number(row, "priceMin")
-        if value <= 0 or trades <= 0 or last <= 0 or high < low:
+        last = number(row, "pDrCotVal", "pClosing")
+        volume = number(row, "qTotTran5J")
+        # In some TSETMC market-watch responses ztt is absent/zero even
+        # while qtj (traded volume) and qtc (traded value) are populated.
+        # Do not reject a valid share solely because trade-count is missing.
+        if value <= 0 or (trades <= 0 and volume <= 0) or last <= 0:
             continue
+        row["pDrCotVal"] = last
         row["_symbol"] = get_symbol(raw)
         row["_inscode"] = get_inscode(raw)
         equities.append(row)
@@ -362,7 +365,19 @@ def main():
     LOG.info("۲) پس از حذف ابزارهای غیرسهامی: %d نماد؛ انتخاب %d نماد فعال برای تاریخچه.",
              equity_count, len(candidates))
     if not candidates:
-        raise RuntimeError("پس از فیلتر اولیه هیچ نماد سهامی معتبری باقی نماند.")
+        # Send a diagnostic report instead of silently ending before Bale.
+        message = (
+            "⚠️ بورس‌یار | گزارش اجرای ناموفق\n"
+            f"داده خام TSETMC: {len(rows)} ردیف\n"
+            f"نمادهای عبورکرده از فیلتر نوع ابزار: {equity_count}\n"
+            "نماد فعال برای دریافت تاریخچه پیدا نشد.\n"
+            "علت محتمل: فیلدهای ارزش/حجم/قیمت در پاسخ بازار با قالب فعلی هم‌خوان نیستند.\n"
+            "گزارش تشخیصی در GitHub Actions ثبت شده است."
+        )
+        LOG.error("هیچ نامزد فعالی باقی نماند؛ ارسال گزارش خطا به بله...")
+        send_bale(message)
+        LOG.info("گزارش نبود نماد فعال به بله ارسال شد.")
+        return
 
     LOG.info("۳) دریافت اطلاعات حقیقی/حقوقی به‌صورت گروهی...")
     clients = client_type_map()
@@ -389,4 +404,18 @@ if __name__ == "__main__":
         main()
     except Exception as exc:
         LOG.exception("اسکن ناموفق بود: %s", exc)
+        # Notify Bale about failures occurring before the normal report stage.
+        # Avoid retrying a failed Bale send, which would only duplicate the same error.
+        if "ارسال به بله ناموفق بود" not in str(exc):
+            try:
+                notice = (
+                    "🚨 بورس‌یار | اسکن با خطا متوقف شد\n"
+                    f"مرحله اجرا: دریافت/پردازش داده\n"
+                    f"شرح خطا: {str(exc)[:700]}\n"
+                    "جزئیات کامل در گزارش GitHub Actions موجود است."
+                )
+                send_bale(notice)
+                LOG.info("گزارش خطای توقف اسکن به بله ارسال شد.")
+            except Exception as notify_exc:
+                LOG.error("ارسال گزارش خطا به بله نیز ناموفق بود: %s", notify_exc)
         sys.exit(1)
