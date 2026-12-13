@@ -335,14 +335,14 @@ def analyze_candidates(candidates: list[dict], clients: dict[str, dict]):
     )
     return results, errors, source_counts
 
-def format_message(results: list[dict], total: int, elapsed: float, errors: list):
+def format_message(results: list[dict], total: int, elapsed: float, errors: list, source_counts: dict):
     lines = [
         "🔎 بورس‌یار | گزارش شکار سهام",
         f"نمادهای انتخاب‌شده برای بررسی: {total}",
         f"نمادهای تحلیل‌شده واجد شرایط: {len(results)}",
+        f"استفاده از داده زنده: {source_counts.get('داده زنده TSETMC', 0)}",
+        f"استفاده از آخرین سابقه تاریخی: {source_counts.get('آخرین سابقه تاریخی', 0)}",
         f"زمان پردازش: {elapsed:.1f} ثانیه",
-        f"استفاده از داده زنده: {sum(1 for x in results if x.get('data_source') == 'داده زنده TSETMC')}",
-        f"استفاده از آخرین سابقه تاریخی: {sum(1 for x in results if x.get('data_source') == 'آخرین سابقه تاریخی')}",
         f"خطا/داده ناقص: {len(errors)}",
         "━━━━━━━━━━━━━━━━━━",
     ]
@@ -439,7 +439,7 @@ def main():
     )
 
     elapsed = time.time() - started
-    message = format_message(results, len(candidates), elapsed, errors)
+    message = format_message(results, len(candidates), elapsed, errors, source_counts)
     print(message)
     LOG.info("پایان تحلیل: %d نتیجه؛ %d خطا؛ %.1f ثانیه.", len(results), len(errors), elapsed)
 
