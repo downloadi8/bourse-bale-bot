@@ -172,14 +172,14 @@ def normalize_market_row(row: dict) -> dict:
     # The market-watch API uses short field names in some deployments.
     aliases = {
         "pClosing": ("pClosing", "pc"),
-        "pDrCotVal": ("pDrCotVal", "pl"),
+        "pDrCotVal": ("pDrCotVal", "pl", "pdv"),
         "priceFirst": ("priceFirst", "pf"),
         "priceMin": ("priceMin", "pMin", "pmin", "pmn"),
         "priceMax": ("priceMax", "pMax", "pmax", "pmx"),
         "priceYesterday": ("priceYesterday", "py"),
-        "qTotTran5J": ("qTotTran5J", "qTotTran5", "tvol", "qtottran5j"),
-        "qTotCap": ("qTotCap", "tval", "qtotcap"),
-        "zTotTran": ("zTotTran", "tno", "ztottran"),
+        "qTotTran5J": ("qTotTran5J", "qTotTran5", "tvol", "qtottran5j", "qtj"),
+        "qTotCap": ("qTotCap", "tval", "qtotcap", "qtc"),
+        "zTotTran": ("zTotTran", "tno", "ztottran", "ztt"),
     }
     out = dict(merged)
     for target, keys in aliases.items():
